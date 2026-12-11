@@ -76,25 +76,47 @@ def test_a_call_becomes_the_list_it_returns():
     )
 
 
-def test_the_same_as_writing_the_list():
-    """`x in f(...)` is exactly `x in [...its answer...]`, in every form."""
-    functions = [_ancestors()]
-    for written in (
-        "handle in {}",
-        "handle not in {}",
-        "not handle in {}",
-        "father in {}",
-        "father_handle in {}",
-        "father.handle in {}",
-        "any(c in {} for c in children)",
-        "any(c.handle in {} for c in children)",
-        "any(r.ref in {} for r in child_ref_list)",
-        "len([c for c in children if c in {}]) > 0",
-    ):
-        namespace = "Person" if written.startswith(("handle", "not")) else "Family"
-        called = _where(namespace, written.format("ancestors(gramps_id='I0001')"), functions)
-        listed = _where(namespace, written.format("['h1', 'h2']"), ())
-        assert repr(called) == repr(listed), written
+@pytest.mark.parametrize(
+    "namespace, written, stored",
+    [
+        # the record's own handle, and loops: as written
+        ("Person", "handle in {}", None),
+        ("Person", "handle not in {}", None),
+        ("Person", "not handle in {}", None),
+        ("Family", "father_handle in {}", None),
+        ("Family", "any(c in {} for c in children)", None),
+        ("Family", "any(c.handle in {} for c in children)", None),
+        ("Family", "any(r.ref in {} for r in child_ref_list)", None),
+        ("Family", "len([c for c in children if c in {}]) > 0", None),
+        # a link, with `in` and no `not`: its stored handle
+        ("Family", "father in {}", "father_handle in {}"),
+        ("Family", "father.handle in {}", "father_handle in {}"),
+        ("Family", "mother in {}", "mother_handle in {}"),
+        ("Family", "children[0] in {}", "child_ref_list[0].ref in {}"),
+        ("Person", "parent_families[0] in {}", "parent_family_list[0] in {}"),
+        ("Person", "parent_families[0].father in {}", "parent_families[0].father_handle in {}"),
+        ("Person", "any(f.father in {} for f in parent_families)", "any(f.father_handle in {} for f in parent_families)"),
+        ("Person", "not any(f.father in {} for f in parent_families)", "not any(f.father_handle in {} for f in parent_families)"),
+        (
+            "Family",
+            "father in {} or gramps_id == 'F0001'",
+            "father_handle in {} or gramps_id == 'F0001'",
+        ),
+        # under a `not`, a link to a missing record differs: as written
+        ("Family", "father not in {}", None),
+        ("Family", "not father in {}", None),
+        ("Family", "not (father in {} and gramps_id == 'F0001')", None),
+        ("Person", "any(not f.father in {} for f in parent_families)", None),
+    ],
+)
+def test_the_same_as_writing_the_list(namespace, written, stored):
+    """`x in f(...)` is `x in [...its answer...]`, except that a link (with
+    `in`, no `not`) is compared as stored -- see `query.stored_handle_ref`."""
+    families_of = QueryFunction("families_of", "Person", (), "Family", Recorder())
+    call = "families_of" if "parent_families[0] in" in written else "ancestors"
+    called = _where(namespace, written.format(f"{call}(gramps_id='I0001')"), [_ancestors(), families_of])
+    listed = _where(namespace, (stored or written).format("['h1', 'h2']"), ())
+    assert repr(called) == repr(listed)
 
 
 def test_every_argument_reaches_the_call_with_defaults_filled_in():

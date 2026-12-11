@@ -1235,6 +1235,18 @@ stop at records the user can't see rather than walk through them, answer
 the same empty list for a starting record that's missing and one that's
 hidden, and return handles only.
 
+**It returns handles of records that exist** (and that the user can
+see). GOQL relies on that to make `father in ancestors(...)` fast: a link
+compared with such a list is read as this record stores it
+(`father_handle`), without looking the father up, and a loop that only
+asks whether each entry is in the list (`any(c in ancestors(...) for c in
+children)`, `len([c for c in children if c in ancestors(...)])`) reads
+the stored list without the linked records. The answer is the same,
+since a stored handle naming a missing record can't be in such a list.
+Under a `not` (`father not in ancestors(...)`) a link to a missing record
+would be "not in the list" one way and unknown the other, so there the
+link is still looked up.
+
 Completion offers a function after `path in` when it returns the kind of
 record `path` links to, then its arguments inside the parentheses:
 `gramps_id=` and `handle=` first, then the rest not yet given, then what

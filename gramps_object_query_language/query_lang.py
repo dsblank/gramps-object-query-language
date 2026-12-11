@@ -206,6 +206,7 @@ from .query import (
     resolve_ref_string,
     _schema_properties,
     self_name,
+    stored_handle_ref,
     unwrap_ref,
     walk_schema,
 )
@@ -1042,6 +1043,8 @@ def _translate_compare(node: ast.Compare, spec: ObjectTypeSpec) -> dict:
                 # `Env` list (no bookmarks yet, ...) just matches nothing.
                 raise QueryLangError("'in' requires a non-empty list")
             leaf = {"column": column, "op": "in", "value": value}
+            if getattr(rhs, "stored", False):
+                leaf["existing_handles"] = True
         elif _is_path_node(rhs):
             # "'substring' in field" / "other_field in field" -- a plain
             # substring test, mirroring what `in` already means for two real
@@ -2132,6 +2135,9 @@ class _FunctionList(_EnvList):
 
     function: str = ""
     returns: str = ""
+    #: Used with a plain `in` that no `not` reaches (`_mark_stored_lists`),
+    #: so a link can be compared as stored -- see `query.stored_handle_ref`.
+    stored: bool = False
 
 
 def _function_list_misused(node: ast.AST) -> QueryLangError:
@@ -2361,7 +2367,30 @@ def _substitute(
     if by_name:
         node = ast.fix_missing_locations(_FunctionSubstituter(by_name).visit(node))
         _check_function_lists(node)
+        _mark_stored_lists(node)
     return node
+
+
+def _mark_stored_lists(node: ast.AST, negated: bool = False) -> None:
+    """Marks each function list used with `in` that no `not` reaches as
+    `stored`: a function returns handles of records that exist, so there a
+    link can be compared as this record stores it (`father_handle`) rather
+    than by reading the linked record. Under a `not` the two differ for a
+    link to a missing (or hidden) record -- unknown, or plainly not in the
+    list -- so those keep the lookup. `any(...)`, `len(...)` and a
+    comprehension's `if` only ask whether a condition is true, so a `not`
+    outside them doesn't reach in."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        _mark_stored_lists(node.operand, not negated)
+        return
+    if isinstance(node, ast.Compare):
+        for op, right in zip(node.ops, node.comparators):
+            if isinstance(right, _FunctionList) and isinstance(op, ast.In) and not negated:
+                right.stored = True
+    if isinstance(node, (ast.Call, ast.ListComp, ast.GeneratorExp)):
+        negated = False
+    for child in ast.iter_child_nodes(node):
+        _mark_stored_lists(child, negated)
 
 
 def _handle_kinds(ref: Any, spec: ObjectTypeSpec) -> frozenset:
@@ -2983,7 +3012,12 @@ def json_column_to_ref(column: Union[str, dict], spec: ObjectTypeSpec) -> Column
         else:
             condition = where_list_to_ast(payload["where"], _collection_condition_spec(collection))
         if "project" not in payload:
-            return CollectionCount(collection, condition)
+            where = payload.get("where") or []
+            # `len([c for c in children if c in ancestors(...)])`: see `Exists.stored_handles`
+            stored = isinstance(collection, Collection) and len(where) == 1 and bool(
+                where[0].get("existing_handles")
+            )
+            return CollectionCount(collection, condition, stored_handles=stored)
         if isinstance(collection, Backlinks):
             raise QueryError(f"can't count a field of {payload['relationship']!r}")
         projection = _resolve_projection(_collection_condition_spec(collection), payload["project"])
@@ -3227,6 +3261,9 @@ def _condition_from_json(condition: dict, spec: ObjectTypeSpec) -> Any:
     if op == "in":
         for item in condition["value"]:
             _check_literal_kind(column, item, spec)
+        if condition.get("existing_handles"):
+            # handles of records that exist: compare a link as stored
+            column = stored_handle_ref(column)
         return In(column, condition["value"])
     if op == "like":
         return Like(column, condition["value"])
@@ -3343,7 +3380,10 @@ def _node_from_json(node: dict, spec: ObjectTypeSpec) -> Any:
             condition = _backlink_condition_from_json(payload["where"])
         else:
             condition = where_list_to_ast(payload["where"], _collection_condition_spec(collection))
-        return Exists(collection, condition)
+        where = payload.get("where") or []
+        # `any(c in ancestors(...) for c in children)`: see `Exists.stored_handles`
+        stored = len(where) == 1 and bool(where[0].get("existing_handles"))
+        return Exists(collection, condition, stored_handles=stored)
     if "any" in node:
         payload = node["any"]
         array_ref, element_spec = resolve_any_path(spec, payload["path"])

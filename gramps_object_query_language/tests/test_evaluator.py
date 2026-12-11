@@ -780,6 +780,134 @@ def test_caller_function_by_gramps_id(db_handles):
     )
 
 
+@pytest.fixture(scope="module")
+def dangling_db():
+    """Links to records that don't exist, where comparing a stored handle
+    and looking the record up could differ: `dangling` has a missing
+    father and a missing child besides a real one, `only_dangling` nothing
+    real, and `stray` (a person) a missing parent family before a real
+    one."""
+    dbman = CLIDbManager(DbState())
+    dirpath, db_name = dbman.create_new_db_cli("_test_dangling", dbid="sqlite")
+    db = make_database("sqlite")
+    db.load(dirpath)
+    handles = {}
+    with DbTxn("setup", db) as trans:
+        for key, given in (("dad", "Dad"), ("mom", "Mom"), ("kid", "Kid"), ("other", "Other")):
+            person = Person()
+            person.set_primary_name(_name(given, "Linked"))
+            handles[key] = db.add_person(person, trans)
+
+        def family(key, father, mother, children):
+            family = Family()
+            family.set_father_handle(father)
+            family.set_mother_handle(mother)
+            for child in children:
+                child_ref = ChildRef()
+                child_ref.set_reference_handle(child)
+                family.add_child_ref(child_ref)
+            handles[key] = db.add_family(family, trans)
+
+        family("linked", handles["dad"], handles["mom"], [handles["kid"]])
+        family("dangling", "MISSING-PERSON", handles["mom"], ["MISSING-PERSON", handles["kid"]])
+        family("only_dangling", "MISSING-PERSON", None, ["MISSING-PERSON"])
+        family("empty", None, None, [])
+        stray = Person()
+        stray.set_primary_name(_name("Stray", "Linked"))
+        stray.add_parent_family_handle("MISSING-FAMILY")
+        stray.add_parent_family_handle(handles["linked"])
+        handles["stray"] = db.add_person(stray, trans)
+        kid = db.get_person_from_handle(handles["kid"])
+        kid.add_parent_family_handle(handles["linked"])
+        db.commit_person(kid, trans)
+    yield db, handles
+    db.close()
+    dbman.remove_database(db_name)
+
+
+_DANGLING_FAMILIES = ("linked", "dangling", "only_dangling", "empty")
+_DANGLING_PEOPLE = ("dad", "mom", "kid", "other", "stray")
+
+
+@pytest.mark.parametrize(
+    "namespace, where_expr",
+    [
+        ("Family", "father in {people}"),
+        ("Family", "mother in {people}"),
+        ("Family", "father.handle in {people}"),
+        ("Family", "father not in {people}"),
+        ("Family", "not father in {people}"),
+        ("Family", "father in {people} or mother in {people}"),
+        ("Family", "not (father in {people} or mother in {people})"),
+        ("Family", "not (father in {people} and gramps_id != 'x')"),
+        ("Family", "children[0] in {people}"),
+        ("Family", "children[1] in {people}"),
+        ("Family", "not children[0] in {people}"),
+        ("Family", "any(c in {people} for c in children)"),
+        ("Family", "not any(c in {people} for c in children)"),
+        ("Family", "any(not c in {people} for c in children)"),
+        ("Family", "len([c for c in children if c in {people}]) == 1"),
+        ("Family", "len([c for c in children if c in {people}]) == 0"),
+        ("Family", "len([c for c in children if not c in {people}]) > 0"),
+        ("Person", "parent_families[0] in {families}"),
+        ("Person", "parent_families[1] in {families}"),
+        ("Person", "parent_families[0].father in {people}"),
+        ("Person", "parent_families[1].father in {people}"),
+        ("Person", "not parent_families[0].father in {people}"),
+        ("Person", "any(f.father in {people} for f in parent_families)"),
+        ("Person", "any(f in {families} for f in parent_families)"),
+        ("Person", "not any(f in {families} for f in parent_families)"),
+        ("Person", "len([f for f in parent_families if f in {families}]) == 1"),
+    ],
+)
+def test_function_lists_compare_stored_handles_without_changing_answers(dangling_db, pg_conn, namespace, where_expr):
+    """A function's list lets a link be compared as stored (`father_handle`)
+    rather than looked up -- see `query.stored_handle_ref`. With links to
+    missing records about, every answer must still be the one the lookup
+    gives, which the same handles passed in as `Env` (never compared as
+    stored) do: on SQLite, PostgreSQL and the evaluator alike."""
+    from gramps_object_query_language.functions import QueryFunction
+    from gramps_object_query_language.query import Dialect, Query, compile_query
+    from gramps_object_query_language.query_lang import compile_expr_for_spec, resolve_namespace
+
+    db, handles = dangling_db
+    people = [handles[key] for key in ("dad", "mom", "kid")]
+    families = [handles["linked"]]
+    functions = [
+        QueryFunction("these_people", "Person", (), "Person", lambda **start: people),
+        QueryFunction("these_families", "Person", (), "Family", lambda **start: families),
+    ]
+    spec = resolve_namespace(namespace)
+    keys = _DANGLING_FAMILIES if namespace == "Family" else _DANGLING_PEOPLE
+    get_object = getattr(db, f"get_{spec.table}_from_handle")
+
+    def matches(where):
+        query = Query(select=["handle"], where=where, limit=None)
+        sql, params = compile_query(spec, query, dialect=Dialect.SQLITE)
+        db.dbapi.execute(sql, params)
+        found = {"sqlite": {row[0] for row in db.dbapi.fetchall()}}
+        if pg_conn is not None:
+            sql, params = compile_query(spec, query, dialect=Dialect.POSTGRESQL)
+            found["postgresql"] = _run_on_postgresql(pg_conn, db, sql, params)
+        found["evaluator"] = {
+            handles[key] for key in keys if evaluate_where(db, get_object(handles[key]), where, spec)
+        }
+        return {name: {key for key in keys if handles[key] in rows} for name, rows in found.items()}
+
+    called = compile_expr_for_spec(
+        spec,
+        where_expr.format(people="these_people(gramps_id='x')", families="these_families(gramps_id='x')"),
+        functions=functions,
+    )
+    passed_in = compile_expr_for_spec(
+        spec, where_expr.format(people="Env.PEOPLE", families="Env.FAMILIES"),
+        env={"PEOPLE": people, "FAMILIES": families},
+    )
+    expected = matches(passed_in)
+    assert len({frozenset(found) for found in expected.values()}) == 1, expected
+    assert matches(called) == expected
+
+
 def test_select_bare_link_returns_its_handle(db_handles):
     from gramps_object_query_language.query import Dialect, Query, compile_query
     from gramps_object_query_language.query_lang import parse_select
