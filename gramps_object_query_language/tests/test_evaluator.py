@@ -685,6 +685,101 @@ def test_sql_and_evaluator_agree_on_bare_links(db_handles, pg_conn, namespace, k
     _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr.format(**handles), expected, pg_conn)
 
 
+def _test_functions(db):
+    """Caller functions that really walk `db_handles`' tree, as a caller's
+    `ancestors()` would: `parents_of`/`children_of` a person, and the one
+    place `within` a place (itself -- the tree has no hierarchy)."""
+    from gramps_object_query_language.functions import QueryFunction
+
+    def person(gramps_id=None, handle=None):
+        found = db.get_person_from_gramps_id(gramps_id) if gramps_id else db.get_person_from_handle(handle)
+        return found.handle
+
+    def parents_of(**start):
+        child = person(**start)
+        return [
+            parent
+            for family in db.iter_families()
+            if child in [ref.ref for ref in family.get_child_ref_list()]
+            for parent in (family.get_father_handle(), family.get_mother_handle())
+            if parent
+        ]
+
+    def children_of(**start):
+        parent = person(**start)
+        return [
+            ref.ref
+            for family in db.iter_families()
+            if parent in (family.get_father_handle(), family.get_mother_handle())
+            for ref in family.get_child_ref_list()
+        ]
+
+    def within(gramps_id=None, handle=None):
+        place = db.get_place_from_gramps_id(gramps_id) if gramps_id else db.get_place_from_handle(handle)
+        return [place.handle]
+
+    return [
+        QueryFunction("parents_of", "Person", (), "Person", parents_of),
+        QueryFunction("children_of", "Person", (), "Person", children_of),
+        QueryFunction("within", "Place", (), "Place", within),
+    ]
+
+
+_CALLER_PEOPLE = ("father", "mother", "no_birth", "child_steve", "child_anna")
+_CALLER_FAMILIES = ("family", "childless_family")
+
+
+@pytest.mark.parametrize(
+    "namespace, keys, where_expr, expected",
+    [
+        # The record's own handle, and `not in`.
+        ("Person", _CALLER_PEOPLE, "handle in parents_of(handle='{child_steve}')", {"father", "mother"}),
+        ("Person", _CALLER_PEOPLE, "handle not in parents_of(handle='{child_steve}')", {"no_birth", "child_steve", "child_anna"}),
+        ("Person", _CALLER_PEOPLE, "not handle in parents_of(handle='{child_steve}')", {"no_birth", "child_steve", "child_anna"}),
+        # An empty answer matches nothing.
+        ("Person", _CALLER_PEOPLE, "handle in parents_of(handle='{father}')", set()),
+        ("Person", _CALLER_PEOPLE, "handle not in parents_of(handle='{father}')", set(_CALLER_PEOPLE)),
+        # A link: bare, its column, `.handle`.
+        ("Family", _CALLER_FAMILIES, "father in parents_of(handle='{child_anna}')", {"family"}),
+        ("Family", _CALLER_FAMILIES, "father_handle in parents_of(handle='{child_anna}')", {"family"}),
+        ("Family", _CALLER_FAMILIES, "father.handle in parents_of(handle='{child_anna}')", {"family"}),
+        # No mother at all isn't "not one of them", as with any `not in [...]`.
+        ("Family", _CALLER_FAMILIES, "mother not in parents_of(handle='{child_anna}')", set()),
+        # Two links on.
+        ("Person", _CALLER_PEOPLE, "birth.place in within(handle='{place}')", {"father"}),
+        ("Event", ("birth_father", "birth_private"), "place in within(handle='{place}')", {"birth_father"}),
+        # Inside a loop: a collection, its entries' fields, a stored list.
+        ("Family", _CALLER_FAMILIES, "any(c in children_of(handle='{father}') for c in children)", {"family"}),
+        ("Family", _CALLER_FAMILIES, "any(c.handle in children_of(handle='{father}') for c in children)", {"family"}),
+        ("Family", _CALLER_FAMILIES, "any(r.ref in children_of(handle='{father}') for r in child_ref_list)", {"family"}),
+        ("Family", _CALLER_FAMILIES, "child_ref_list[1].ref in children_of(handle='{mother}')", {"family"}),
+        ("Family", _CALLER_FAMILIES, "len([c for c in children if c in children_of(handle='{father}')]) == 2", {"family"}),
+        # Combined with other conditions, and two calls.
+        ("Person", _CALLER_PEOPLE, "handle in parents_of(handle='{child_steve}') and gender == Person.FEMALE", {"mother"}),
+        ("Person", _CALLER_PEOPLE, "handle in parents_of(handle='{child_steve}') or handle in children_of(handle='{mother}')", set(_CALLER_PEOPLE) - {"no_birth"}),
+    ],
+)
+def test_sql_and_evaluator_agree_on_caller_functions(db_handles, pg_conn, namespace, keys, where_expr, expected):
+    """A caller function's answer works wherever a list after `in` does, on
+    SQLite, PostgreSQL and the evaluator alike."""
+    from gramps_object_query_language.query_lang import resolve_namespace
+
+    db, handles = db_handles
+    spec = resolve_namespace(namespace)
+    _assert_sql_and_evaluator_agree(
+        db, handles, spec, keys, where_expr.format(**handles), expected, pg_conn, _test_functions(db)
+    )
+
+
+def test_caller_function_by_gramps_id(db_handles):
+    db, handles = db_handles
+    steve = db.get_person_from_handle(handles["child_steve"]).gramps_id
+    _assert_sql_and_evaluator_agree(
+        db, handles, PERSON, _CALLER_PEOPLE, f"handle in parents_of(gramps_id='{steve}')", {"father", "mother"}, None,
+        _test_functions(db),
+    )
+
+
 def test_select_bare_link_returns_its_handle(db_handles):
     from gramps_object_query_language.query import Dialect, Query, compile_query
     from gramps_object_query_language.query_lang import parse_select
@@ -1849,7 +1944,7 @@ def _rows_on_postgresql(conn, db, sql: str, params: list) -> list:
         conn.rollback()
 
 
-def _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr, expected, pg_conn):
+def _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr, expected, pg_conn, functions=()):
     """Compiles `where_expr` against `spec`, runs it on `db`'s SQLite backend
     (and, given `pg_conn`, on PostgreSQL too), and checks that the matching
     `keys` (into `handles`) are exactly `expected` on each, and that
@@ -1857,7 +1952,7 @@ def _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr, expecte
     from gramps_object_query_language.query import Dialect, Query, compile_query
     from gramps_object_query_language.query_lang import parse_expr_for_spec, where_list_to_ast
 
-    where = where_list_to_ast(parse_expr_for_spec(spec, where_expr), spec)
+    where = where_list_to_ast(parse_expr_for_spec(spec, where_expr, functions=functions), spec)
     query = Query(select=["handle"], where=where)
     sql, params = compile_query(spec, query, dialect=Dialect.SQLITE)
     db.dbapi.execute(sql, params)

@@ -114,11 +114,13 @@ from __future__ import annotations
 
 import ast
 import copy
+import difflib
+import keyword
 import re
 import contextlib
 import contextvars
 from dataclasses import replace
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from gramps.gen.datehandler import parser as _date_parser
 from gramps.gen.lib import (
@@ -191,6 +193,9 @@ from .query import (
     SelectRef,
     default_ref_key,
     _did_you_mean,
+    _COLLECTIONS,
+    _RELATIONSHIPS,
+    json_handle_kind,
     ref_value_type,
     relationship_link,
     relationship_target,
@@ -328,7 +333,11 @@ def _syntax_error(kind: str, text: str, error: SyntaxError) -> "QueryLangError":
     where = f" at column {column}" if column and column <= len(text) else ""
     reason = "" if error.msg == "invalid syntax" else f" ({error.msg})"
     # Hints go before any " -- ": clients may show only that first part.
-    if re.search(r"(?<![=!<>])=(?!=)", text):
+    # A named argument (`generations=4`) is an `=` too, so it doesn't count.
+    unnamed = re.sub(r"[(,]\s*[A-Za-z_]\w*\s*=(?!=)", "(", text)
+    if "positional argument follows keyword argument" in (error.msg or ""):
+        hint = ", write every argument by name, e.g. generations=4"
+    elif re.search(r"(?<![=!<>])=(?!=)", unnamed):
         hint = ", a single = isn't a comparison; write =="
     elif not where:
         hint = ", it ends too early; something is missing at the end"
@@ -1025,6 +1034,8 @@ def _translate_compare(node: ast.Compare, spec: ObjectTypeSpec) -> dict:
         if isinstance(rhs, ast.List):
             # "field in [v1, v2, ...]" -- list membership.
             column = _translate_column_or_computed(node.left, spec)
+            if isinstance(rhs, _FunctionList):
+                _check_function_target(node, column, rhs, spec)
             value = _translate_list(rhs)
             if not value and not isinstance(rhs, _EnvList):
                 # A literal `[]` is almost certainly a mistake; an empty
@@ -1054,6 +1065,10 @@ def _translate_compare(node: ast.Compare, spec: ObjectTypeSpec) -> dict:
                     )
                 leaf = {"column": column, "op": "contains", "value": substring}
         else:
+            # `handle in ancestors(...)` where the caller supplies no such function.
+            unsupported = _unsupported_call(rhs) if isinstance(rhs, ast.Call) else None
+            if unsupported:
+                raise QueryLangError(unsupported)
             raise QueryLangError(
                 "'in' requires either a list literal ('field in [1, 2]') or a "
                 f"field path on the right ('... in field', a substring test): {_show(node)}"
@@ -2017,6 +2032,8 @@ class _EnvConstant(ast.Constant):
 
 
 def _env_list_misused(node: ast.AST) -> QueryLangError:
+    if isinstance(node, _FunctionList):
+        return _function_list_misused(node)
     name = f"{ENV_NAME}.{node.env_name}"  # type: ignore[attr-defined]
     return QueryLangError(f"{name} is a list; use it with 'in', e.g. handle in {name}")
 
@@ -2075,6 +2092,322 @@ class _EnvSubstituter(ast.NodeTransformer):
 
 def _substitute_env(node: ast.AST, env: Optional[Mapping[str, EnvValue]]) -> ast.AST:
     return ast.fix_missing_locations(_EnvSubstituter(env).visit(node))
+
+
+# --- caller-supplied functions: ancestors(gramps_id='I0001') -----------------
+#
+# See functions.py. A call is checked against its declaration, run once, and
+# replaced by an `_EnvList` of the handles it returned -- the same literal an
+# `Env` list becomes -- before any other translation, so it works everywhere
+# `in [...]` does, in SQL and the evaluator alike.
+
+#: An example Gramps ID for each kind of record, for error messages.
+_EXAMPLE_IDS = {
+    "Person": "I0001", "Family": "F0001", "Event": "E0001", "Place": "P0001",
+    "Source": "S0001", "Citation": "C0001", "Repository": "R0001", "Media": "O0001",
+    "Note": "N0001",
+}
+
+class _Required:
+    def __repr__(self) -> str:
+        return "REQUIRED"
+
+
+#: A `Param` default meaning the argument must be given (`functions.REQUIRED`).
+_REQUIRED: Any = _Required()
+
+#: The starting record's two names: one of them, by name, in every call.
+_START_NAMES = ("gramps_id", "handle")
+
+
+def _plural(kind: str) -> str:
+    """`people` for `Person`, `places` for `Place`."""
+    return {"Person": "people", "Family": "families", "Media": "media"}.get(kind, kind.lower() + "s")
+
+
+class _FunctionList(_EnvList):
+    """A caller-supplied function's result, substituted for its call (see
+    `_FunctionSubstituter`). `function` and `returns` name it and the kind
+    of record it returns, for error messages; `_show` quotes the call."""
+
+    function: str = ""
+    returns: str = ""
+
+
+def _function_list_misused(node: ast.AST) -> QueryLangError:
+    call = _show(node)
+    return QueryLangError(
+        f"{node.function}() gives a list of {_plural(node.returns)}; use it with 'in', "  # type: ignore[attr-defined]
+        f"e.g. handle in {call}"
+    )
+
+
+def _path_names() -> set:
+    """Every name a path can start with, in any namespace: columns,
+    relationships, collections and top-level JSON fields."""
+    names = {"referrer", "backlinks", ENV_NAME}
+    for spec in _NAMES.values():
+        names |= set(spec.columns)
+        names |= set(_RELATIONSHIPS.get(spec.table, {}))
+        names |= set(_COLLECTIONS.get(spec.table, {}))
+        names |= set(_schema_properties(spec.cls.get_schema()))
+    return names
+
+
+def check_function_declaration(function: Any) -> None:
+    """Refuses a `QueryFunction` that would make GOQL ambiguous: a name that
+    is already a GOQL function or a field (`enclosed_by`), a kind of record
+    GOQL doesn't know, or a parameter declared twice. A programming error,
+    so `ValueError`."""
+    name = function.name
+    if not isinstance(name, str) or not name.isidentifier() or name.startswith("_") or keyword.iskeyword(name):
+        raise ValueError(f"QueryFunction name {name!r}: not a plain name")
+    if name in _FUNCTION_NAMES or name in _INTERNAL_CALLS or name in _INSTEAD_OF:
+        raise ValueError(f"QueryFunction name {name!r} is already a GOQL function name")
+    if name in _path_names():
+        raise ValueError(
+            f"QueryFunction name {name!r} is already a field, link or list name in GOQL; "
+            f"a function by that name would make {name} mean two things"
+        )
+    for kind, what in ((function.start, "start"), (function.returns, "returns")):
+        if kind not in _NAMESPACES or kind != kind.capitalize():
+            raise ValueError(f"QueryFunction {name!r}: {what} {kind!r} isn't a kind of record, such as 'Person'")
+    if "gramps_id" not in _NAMESPACES[function.start].columns:
+        raise ValueError(f"QueryFunction {name!r}: a {function.start} has no gramps_id to start from")
+    params = [param.name for param in function.params]
+    if len(set(params)) != len(params):
+        raise ValueError(f"QueryFunction {name!r}: a parameter is declared twice: {params}")
+
+
+def _function_map(functions: Iterable[Any]) -> Dict[str, Any]:
+    by_name: Dict[str, Any] = {}
+    for function in functions:
+        if function.name in by_name:
+            raise ValueError(f"two QueryFunctions are named {function.name!r}")
+        by_name[function.name] = function
+    return by_name
+
+
+def _argument_value(function: Any, name: str, node: ast.AST, example: str) -> Any:
+    """The value written for argument `name`: a literal or an `Env` value,
+    never a path read from each record."""
+    if isinstance(node, _EnvList):
+        raise QueryLangError(f"{function.name}()'s {name} is one value, not a list: {_show(node)}")
+    if isinstance(node, ast.Constant):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        return -node.operand.value
+    if _is_path_node(node) or isinstance(node, ast.Name):
+        raise QueryLangError(
+            f"{function.name}()'s {name} must be written out, e.g. {example}, "
+            f"not taken from each record -- the call runs once, before the query"
+        )
+    raise QueryLangError(f"{function.name}()'s {name} must be a value, e.g. {example}: got {_show(node)}")
+
+
+def _call_arguments(function: Any, node: ast.Call) -> Dict[str, Any]:
+    """`node`'s arguments, checked against `function`'s declaration, with
+    defaults filled in: what `function.call` gets."""
+    fname = function.name
+    example_id = _EXAMPLE_IDS.get(function.start, "X0001")
+    start_example = f"{fname}(gramps_id='{example_id}')"
+    if node.args:
+        raise QueryLangError(f"{fname}() takes its arguments by name, e.g. {start_example}")
+    params = {param.name: param for param in function.params}
+    takes = ", ".join(["gramps_id or handle", *params])
+    arguments: Dict[str, Any] = {}
+    for kw in node.keywords:
+        if kw.arg is None:
+            raise QueryLangError(f"{fname}() takes its arguments by name, e.g. {start_example}")
+        if kw.arg in _START_NAMES:
+            example = f"gramps_id='{example_id}'" if kw.arg == "gramps_id" else "handle=Env.HOME_PERSON"
+            value = _argument_value(function, kw.arg, kw.value, example)
+            if not isinstance(value, str):
+                raise QueryLangError(f"{fname}()'s {kw.arg} is text, e.g. {example}")
+            arguments[kw.arg] = value
+            continue
+        param = params.get(kw.arg)
+        if param is None:
+            names = [*_START_NAMES, *params]
+            close = [name for name in names if _abbreviates(kw.arg, name)] or difflib.get_close_matches(
+                kw.arg, names, n=1, cutoff=0.6
+            )
+            hint = f"; did you mean {close[0]}?" if close else ""
+            raise QueryLangError(f"{fname}() has no argument {kw.arg}{hint} (takes: {takes})")
+        sample = param.default if param.default is not _REQUIRED else (param.min if param.min is not None else 1)
+        example = f"{param.name}={sample!r}" if param.type is not str else f"{param.name}='...'"
+        value = _argument_value(function, kw.arg, kw.value, example)
+        arguments[kw.arg] = _checked_param(function, param, value)
+    starts = [name for name in _START_NAMES if name in arguments]
+    if not starts:
+        raise QueryLangError(
+            f"{fname}() needs a {function.start.lower()}: {start_example}, or {fname}(handle=...)"
+        )
+    if len(starts) > 1:
+        raise QueryLangError(f"{fname}() takes gramps_id or handle, not both")
+    for param in function.params:
+        if param.name not in arguments:
+            if param.default is _REQUIRED:
+                raise QueryLangError(f"{fname}() needs {param.name}=... (takes: {takes})")
+            arguments[param.name] = param.default
+    return arguments
+
+
+def _abbreviates(short: str, name: str) -> bool:
+    """`gens` for `generations`: the same first letter, then the rest of
+    `short`'s letters in order."""
+    if not short or short[0] != name[0]:
+        return False
+    letters = iter(name)
+    return all(letter in letters for letter in short)
+
+
+def _checked_param(function: Any, param: Any, value: Any) -> Any:
+    fname = function.name
+    if param.type is bool:
+        if not isinstance(value, bool):
+            raise QueryLangError(f"{fname}()'s {param.name} is True or False, got {value!r}")
+        return value
+    if param.type is int:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise QueryLangError(f"{fname}()'s {param.name} is a whole number, got {value!r}")
+        low, high = param.min, param.max
+        if (low is not None and value < low) or (high is not None and value > high):
+            if low is not None and high is not None:
+                bounds = f"{low} to {high}"
+            elif low is not None:
+                bounds = f"at least {low}"
+            else:
+                bounds = f"at most {high}"
+            raise QueryLangError(f"{fname}()'s {param.name} is {bounds}, got {value}")
+        return value
+    if not isinstance(value, str):
+        raise QueryLangError(f"{fname}()'s {param.name} is text, got {value!r}")
+    return value
+
+
+class _FunctionSubstituter(ast.NodeTransformer):
+    """Replaces each call of a caller-supplied function with the list of
+    handles it returns (an `_FunctionList`), after checking its arguments;
+    a call with the same arguments runs once per parse. Runs after `Env`
+    substitution, so `handle=Env.HOME_PERSON` arrives as a plain string."""
+
+    def __init__(self, functions: Dict[str, Any]):
+        self.functions = functions
+        self.results: Dict[Tuple[Any, ...], List[str]] = {}
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if not isinstance(node.func, ast.Name):
+            return node
+        name = node.func.id
+        function = self.functions.get(name)
+        if function is None:
+            if name not in _FUNCTION_NAMES and name not in _INTERNAL_CALLS and name not in _INSTEAD_OF:
+                close = difflib.get_close_matches(name, list(self.functions), n=1, cutoff=0.75)
+                if close:
+                    raise QueryLangError(f"unknown function {name}(); did you mean {close[0]}()?")
+            return node
+        arguments = _call_arguments(function, node)
+        key = (name, *sorted(arguments.items()))
+        if key not in self.results:
+            handles = list(function.call(**arguments))
+            for handle in handles:
+                if not isinstance(handle, str):
+                    raise TypeError(f"{name}() returned {handle!r}, not a handle")
+            self.results[key] = handles
+        result = _FunctionList(elts=[ast.Constant(value=h) for h in self.results[key]], ctx=ast.Load())
+        result.function = name
+        result.returns = function.returns
+        result.env_name = name
+        return ast.copy_location(result, node)
+
+
+def _check_function_lists(node: ast.AST) -> None:
+    """A function's list is only ever used after `in`/`not in`; anywhere
+    else -- `len(...)` of it, a loop over it, `==` -- is refused, saying
+    what to write instead."""
+    allowed = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Compare):
+            for op, right in zip(sub.ops, sub.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)) and isinstance(right, _FunctionList):
+                    allowed.add(id(right))
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("len", "count"):
+            for arg in sub.args[:1]:
+                if isinstance(arg, _FunctionList):
+                    raise QueryLangError(
+                        f"{_show(sub)} is one number for the whole query, not one for each record "
+                        f"-- use {_show(arg)} with 'in', e.g. handle in {_show(arg)}"
+                    )
+        if isinstance(sub, _FunctionList) and id(sub) not in allowed:
+            raise _function_list_misused(sub)
+
+
+def _substitute(
+    node: ast.AST, env: Optional[Mapping[str, EnvValue]], functions: Iterable[Any] = ()
+) -> ast.AST:
+    """`Env.NAME` values, then caller-supplied functions' results, put in
+    place before any other translation."""
+    node = _substitute_env(node, env)
+    by_name = _function_map(functions)
+    if by_name:
+        node = ast.fix_missing_locations(_FunctionSubstituter(by_name).visit(node))
+        _check_function_lists(node)
+    return node
+
+
+def _handle_kinds(ref: Any, spec: ObjectTypeSpec) -> frozenset:
+    """The kinds of record (`"Person"`) `ref` can hold the handle of --
+    more than one for a `referrer` -- or none when it isn't a handle."""
+    if isinstance(ref, FlatColumnRef):
+        ref = ref.name
+    if isinstance(ref, str):
+        if ref == "handle" and spec.table and spec.element_base_column is None:
+            return frozenset({spec.cls.__name__})
+        for target, handle_ref in _RELATIONSHIPS.get(spec.table, {}).values():
+            if handle_ref == ref or (isinstance(handle_ref, FlatColumnRef) and handle_ref.name == ref):
+                return frozenset({target.cls.__name__})
+        return frozenset()
+    if isinstance(ref, RelatedObject):
+        return _handle_kinds(ref.field, ref.target)
+    if isinstance(ref, Referrer):
+        return frozenset().union(*(_handle_kinds(field, referrer) for referrer, field in ref.fields if field is not None))
+    if isinstance(ref, JsonPath):
+        kind = json_handle_kind(spec, ref.segments)
+        return frozenset({kind}) if kind else frozenset()
+    return frozenset()
+
+
+def _check_function_target(node: ast.Compare, column: Any, rhs: "_FunctionList", spec: ObjectTypeSpec) -> None:
+    """`x in ancestors(...)`: `x` must hold a handle of the kind of record
+    the function returns, or the test would quietly match nothing."""
+    kinds = _handle_kinds(json_column_to_ref(column, spec), spec)
+    if rhs.returns in kinds:
+        return
+    left, call = _show(node.left), _show(rhs)
+    what = _plural(rhs.returns)
+    kind = " or ".join(sorted(kinds))
+    if not kinds:
+        raise QueryLangError(
+            f"{rhs.function}() gives {what}'s handles, and {left} isn't a handle -- compare a handle, "
+            f"e.g. handle in {call}"
+        )
+    raise QueryLangError(
+        f"{rhs.function}() gives {what}, and {left} is {_a_word(kind)}'s handle -- "
+        f"compare a link to {_a_word(rhs.returns)}"
+    )
+
+
+def _a_word(kind: str) -> str:
+    return f"{'an' if kind[0] in 'AEIOU' else 'a'} {kind.lower()}"
 
 
 #: The lists `name['X']` works on, with the GrampsType their entries'
@@ -2355,7 +2688,8 @@ def _desugar_comprehensions(node: ast.AST) -> ast.AST:
 
 
 def parse_expr_for_spec(
-    spec: ObjectTypeSpec, expr: str, env: Optional[Mapping[str, EnvValue]] = None
+    spec: ObjectTypeSpec, expr: str, env: Optional[Mapping[str, EnvValue]] = None,
+    functions: Iterable[Any] = (),
 ) -> List[dict]:
     """Parse an "almost Python" expression against an already-known `ObjectTypeSpec`.
 
@@ -2374,11 +2708,11 @@ def parse_expr_for_spec(
     except SyntaxError as error:
         raise _syntax_error("invalid syntax", expr, error) from error
     with _quoting(expr):
-        body = _desugar_comprehensions(_substitute_env(tree.body, env))
+        body = _desugar_comprehensions(_substitute(tree.body, env, functions))
         return _translate_top_level(body, spec)
 
 
-def parse_expr(namespace: str, expr: str, env: Optional[Mapping[str, EnvValue]] = None) -> List[dict]:
+def parse_expr(namespace: str, expr: str, env: Optional[Mapping[str, EnvValue]] = None, functions: Iterable[Any] = ()) -> List[dict]:
     """Parse an "almost Python" expression into a `where` condition list.
 
     >>> parse_expr("person", "gender == 1")
@@ -2393,7 +2727,7 @@ def parse_expr(namespace: str, expr: str, env: Optional[Mapping[str, EnvValue]] 
     `eval`/`compile`/`exec`).
     """
     spec = resolve_namespace(namespace)
-    return parse_expr_for_spec(spec, expr, env)
+    return parse_expr_for_spec(spec, expr, env, functions)
 
 
 # --- expr -> query.py AST ----------------------------------------------------
@@ -3018,18 +3352,19 @@ def _node_from_json(node: dict, spec: ObjectTypeSpec) -> Any:
     return _condition_from_json(node, spec)
 
 
-def compile_expr_for_spec(spec: ObjectTypeSpec, expr: str, env: Optional[Mapping[str, EnvValue]] = None) -> Any:
+def compile_expr_for_spec(spec: ObjectTypeSpec, expr: str, env: Optional[Mapping[str, EnvValue]] = None, functions: Iterable[Any] = ()) -> Any:
     """Parse and translate a where-expression string into a `query.py` `where`
     AST (a single comparison, or an `And`/`Or` tree of them), ready for
     `compile_query`/`compile_count_query`. For callers that already have
     `spec` -- see `parse_expr_for_spec`.
     """
-    conditions = parse_expr_for_spec(spec, expr, env)
+    conditions = parse_expr_for_spec(spec, expr, env, functions)
     return where_list_to_ast(conditions, spec)
 
 
 def compile_expr(
-    namespace: str, expr: str, env: Optional[Mapping[str, EnvValue]] = None
+    namespace: str, expr: str, env: Optional[Mapping[str, EnvValue]] = None,
+    functions: Iterable[Any] = (),
 ) -> Tuple[ObjectTypeSpec, Any]:
     """Parse and translate a where-expression string into `(spec, where)`,
     ready to pass straight to `compile_query(spec, Query(where=where), ...)`.
@@ -3043,7 +3378,7 @@ def compile_expr(
     father.death.date.sortval"` becomes `Lt(RelatedObject(...), RelatedObject(...))`.
     """
     spec = resolve_namespace(namespace)
-    return spec, compile_expr_for_spec(spec, expr, env)
+    return spec, compile_expr_for_spec(spec, expr, env, functions)
 
 
 # --- select entries ----------------------------------------------------------
@@ -3057,7 +3392,8 @@ _SELECT_ALIAS_SEPARATOR = " as "
 
 
 def parse_select_entry(
-    spec: ObjectTypeSpec, entry: str, env: Optional[Mapping[str, EnvValue]] = None
+    spec: ObjectTypeSpec, entry: str, env: Optional[Mapping[str, EnvValue]] = None,
+    functions: Iterable[Any] = (),
 ) -> Tuple[SelectRef, str]:
     """Parse one `select` entry string into `(column_ref, response_key)`.
 
@@ -3111,7 +3447,7 @@ def parse_select_entry(
         with _quoting(text):
             ref = json_column_to_ref(
                 _translate_column_or_computed(
-                    _desugar_comprehensions(_substitute_env(node, env)), spec
+                    _desugar_comprehensions(_substitute(node, env, functions)), spec
                 ),
                 spec,
             )
@@ -3137,7 +3473,8 @@ def parse_select_entry(
 
 
 def parse_order_by_entry(
-    spec: ObjectTypeSpec, entry: str, env: Optional[Mapping[str, EnvValue]] = None
+    spec: ObjectTypeSpec, entry: str, env: Optional[Mapping[str, EnvValue]] = None,
+    functions: Iterable[Any] = (),
 ) -> OrderBy:
     """Parse one `order_by` entry string into an `OrderBy`.
 
@@ -3169,7 +3506,7 @@ def parse_order_by_entry(
         with _quoting(text):
             ref = json_column_to_ref(
                 _translate_column_or_computed(
-                    _desugar_comprehensions(_substitute_env(node, env)), spec
+                    _desugar_comprehensions(_substitute(node, env, functions)), spec
                 ),
                 spec,
             )
@@ -3179,7 +3516,8 @@ def parse_order_by_entry(
 
 
 def parse_order_by(
-    spec: ObjectTypeSpec, entries: Sequence[str], env: Optional[Mapping[str, EnvValue]] = None
+    spec: ObjectTypeSpec, entries: Sequence[str], env: Optional[Mapping[str, EnvValue]] = None,
+    functions: Iterable[Any] = (),
 ) -> List[OrderBy]:
     """Parse an `order_by` list of entry strings (see `parse_order_by_entry`),
     most significant first, ready for `Query(order_by=...)`.
@@ -3187,11 +3525,12 @@ def parse_order_by(
     >>> from gramps_object_query_language.query import PERSON
     >>> parse_order_by(PERSON, ["surname", "given_name", "-birth.date.sortval"])
     """
-    return [parse_order_by_entry(spec, entry, env) for entry in entries]
+    return [parse_order_by_entry(spec, entry, env, functions) for entry in entries]
 
 
 def parse_select(
-    spec: ObjectTypeSpec, entries: Sequence[str], env: Optional[Mapping[str, EnvValue]] = None
+    spec: ObjectTypeSpec, entries: Sequence[str], env: Optional[Mapping[str, EnvValue]] = None,
+    functions: Iterable[Any] = (),
 ) -> List[Tuple[SelectRef, str]]:
     """Parse a `select` list of entry strings into `(column_ref, key)` pairs,
     ready for `Query(select=[ref, ...])` plus the response keys to zip each
@@ -3205,7 +3544,7 @@ def parse_select(
     key would silently drop one of them from every result row, and which
     one won would depend on nothing the caller can see.
     """
-    parsed = [parse_select_entry(spec, entry, env) for entry in entries]
+    parsed = [parse_select_entry(spec, entry, env, functions) for entry in entries]
     seen: set = set()
     for _, key in parsed:
         if key in seen:

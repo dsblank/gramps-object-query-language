@@ -1523,3 +1523,48 @@ def test_relationship_on_its_own_is_its_handle(db):
 
 def test_env_quotes_are_just_characters(db):
     assert run(db, "Person", "handle == Env.X", env={"X": "x' or handle != '"}) == []
+
+
+# --- caller-supplied functions (README cookbook) ------------------------------
+
+
+def test_ancestors_readme_example(db):
+    # README-query-language.md's cookbook example: kid1 (I0003 here) has two
+    # ancestors in the fixture, dad1 and mom1; only mom1 died in Chicago.
+    from gramps_object_query_language.functions import Param, QueryFunction
+
+    gramps_ids = {"I0003": "kid1"}
+
+    def ancestors(gramps_id=None, handle=None, generations=15):
+        found, people = [], [gramps_ids.get(gramps_id) or handle]
+        for _ in range(generations):
+            parents = [
+                parent
+                for child in people
+                for family_json, father, mother in db.execute(
+                    "SELECT json_data, father_handle, mother_handle FROM family"
+                )
+                if child in [ref["ref"] for ref in json.loads(family_json or "{}").get("child_ref_list", [])]
+                for parent in (father, mother)
+                if parent
+            ]
+            found += parents
+            people = parents
+        return found
+
+    functions = [QueryFunction("ancestors", "Person", (Param("generations", int, 15, min=1),), "Person", ancestors)]
+    spec, where = compile_expr(
+        "Person",
+        "handle in ancestors(gramps_id='I0003') and death.place.title == 'Chicago, Cook, Illinois, USA'",
+        functions=functions,
+    )
+    sql, params = compile_query(spec, Query(select=["handle"], where=where), dialect=Dialect.SQLITE)
+    assert db.execute(sql, params).fetchall() == [("mom1",)]
+    # Without the place, both parents.
+    spec, where = compile_expr("Person", "handle in ancestors(gramps_id='I0003')", functions=functions)
+    sql, params = compile_query(spec, Query(select=["handle"], where=where), dialect=Dialect.SQLITE)
+    assert db.execute(sql, params).fetchall() == [("dad1",), ("mom1",)]
+    # The README's `father in ...`: the family dad1 fathered.
+    spec, where = compile_expr("Family", "father in ancestors(gramps_id='I0003')", functions=functions)
+    sql, params = compile_query(spec, Query(select=["handle"], where=where), dialect=Dialect.SQLITE)
+    assert db.execute(sql, params).fetchall() == [("fam1",)]

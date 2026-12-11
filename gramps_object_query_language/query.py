@@ -358,6 +358,61 @@ def _relationship_names_hint(spec: ObjectTypeSpec) -> str:
     return hint
 
 
+#: The kind of record a handle stored in JSON links to, keyed by the
+#: class holding the field (its schema's `_class`) and the field's name.
+#: A record's own `handle` is its own kind, so isn't listed. Used where
+#: a handle must be of a given kind -- `x in ancestors(...)` -- and by the
+#: vocabulary, as a field node's `links_to`.
+HANDLE_FIELDS: dict[Tuple[str, str], str] = {
+    ("ChildRef", "ref"): "Person",
+    ("EventRef", "ref"): "Event",
+    ("MediaRef", "ref"): "Media",
+    ("PersonRef", "ref"): "Person",
+    ("PlaceRef", "ref"): "Place",
+    ("RepoRef", "ref"): "Repository",
+    ("Event", "place"): "Place",
+    ("Citation", "source_handle"): "Source",
+    ("Family", "father_handle"): "Person",
+    ("Family", "mother_handle"): "Person",
+    ("LdsOrd", "famc"): "Family",
+    ("LdsOrd", "place"): "Place",
+}
+
+#: The same for lists of handles, by the list's name, wherever it is.
+HANDLE_LISTS: dict[str, str] = {
+    "note_list": "Note",
+    "citation_list": "Citation",
+    "tag_list": "Tag",
+    "family_list": "Family",
+    "parent_family_list": "Family",
+}
+
+
+def schema_class(schema: dict) -> Optional[str]:
+    """The `_class` a schema object node names (`"ChildRef"`), or `None`."""
+    return (_schema_properties(schema).get("_class", {}).get("enum") or [None])[0]
+
+
+def json_handle_kind(spec: ObjectTypeSpec, segments: Sequence[Union[str, int]]) -> Optional[str]:
+    """The kind of record (`"Person"`) whose handle the JSON value at
+    `segments` holds -- `child_ref_list[0].ref`, `citation_list[0]`,
+    `ref` on a loop's entry -- or `None` when it isn't a handle."""
+    if not segments:
+        return None
+    last = segments[-1]
+    if isinstance(last, int):
+        if len(segments) > 1 and isinstance(segments[-2], str):
+            return HANDLE_LISTS.get(segments[-2])
+        return None
+    try:
+        owner = schema_class(walk_schema(spec, segments[:-1]) if len(segments) > 1 else spec.cls.get_schema())
+    except QueryError:
+        return None
+    if last == "handle" and owner is not None and len(segments) == 1 and spec.element_base_column is None:
+        return owner
+    return HANDLE_FIELDS.get((owner, last)) if owner else None
+
+
 def walk_schema(spec: ObjectTypeSpec, segments: Sequence[Union[str, int]]) -> dict:
     """Walk `segments` through `spec`'s Gramps JSON Schema, returning the
     schema node for the value the path lands on. Raises `QueryError` -- with

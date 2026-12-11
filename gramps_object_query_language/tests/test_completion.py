@@ -23,10 +23,25 @@ from pathlib import Path
 import pytest
 
 from gramps_object_query_language.completion import complete, complete_from_vocabularies
+from gramps_object_query_language.functions import Param, QueryFunction
 from gramps_object_query_language.query_lang import QueryLangError
-from gramps_object_query_language.vocabulary import vocabularies
+from gramps_object_query_language.vocabulary import function_vocabulary, vocabularies
 
-CASES = json.loads((Path(__file__).parent / "completion_cases.json").read_text())["cases"]
+_SHARED = json.loads((Path(__file__).parent / "completion_cases.json").read_text())
+CASES = _SHARED["cases"]
+
+#: The shared cases' caller functions, declared as a caller would.
+FUNCTIONS = [
+    QueryFunction(
+        "ancestors",
+        "Person",
+        (Param("generations", int, 15, min=1, max=15), Param("blood_only", bool, False)),
+        "Person",
+        lambda **arguments: [],
+        "People above, by generations",
+    ),
+    QueryFunction("within", "Place", (), "Place", lambda **arguments: [], "Places inside"),
+]
 
 
 @pytest.mark.parametrize(
@@ -35,7 +50,8 @@ CASES = json.loads((Path(__file__).parent / "completion_cases.json").read_text()
 def test_shared_case(case):
     source = case["source"]
     cursor = case.get("cursor", len(source))
-    results = complete(case["namespace"], source, cursor, case.get("env", ()))
+    functions = FUNCTIONS if case.get("functions") else ()
+    results = complete(case["namespace"], source, cursor, case.get("env", ()), functions)
     names = [r["name"] for r in results]
     if "expect" in case:
         assert names == case["expect"]
@@ -48,6 +64,20 @@ def test_shared_case(case):
         assert kinds[name] == kind
     if "start" in case:
         assert all(r["start"] == case["start"] for r in results)
+
+
+def test_shared_functions_are_function_vocabulary():
+    """The shared cases' JSON functions are what `function_vocabulary`
+    makes of `FUNCTIONS`, so a port completing from the JSON sees the
+    same functions this package's cases run with."""
+    assert json.loads(json.dumps(function_vocabulary(FUNCTIONS))) == _SHARED["functions"]
+
+
+def test_functions_from_json_complete_the_same():
+    vocabs = json.loads(json.dumps(vocabularies()))
+    source = "handle in ancestors(gramps_id='I0001', "
+    from_json = complete_from_vocabularies(vocabs, "Person", source, len(source), (), _SHARED["functions"])
+    assert from_json == complete("Person", source, len(source), (), FUNCTIONS)
 
 
 def test_applying_a_completion_replaces_the_typed_prefix():
