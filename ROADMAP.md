@@ -1557,22 +1557,12 @@ living" on the server) is in gramps-connect's `TODO.md`.
   `ILIKE`/`ESCAPE` rendering is only covered by SQL-shape tests; nothing
   runs it against a real PostgreSQL. Needs a PostgreSQL in CI (service
   container, or a test skipped unless a DSN is set), then the same cases
-  as `test_sql_and_evaluator_agree_on_like_and_contains`. Note for anyone
+  as `test_sql_and_evaluator_agree_on_like_and_contains`. (Field-vs-field
+  substring `in` is covered on PostgreSQL by
+  `test_sql_and_evaluator_agree_on_field_vs_field_substring`, added when
+  its literal `%` crashed psycopg2.) Note for anyone
   indexing these columns: a plain btree can serve `LIKE 'Smi%'` (with
   `text_pattern_ops`) but not `ILIKE`; a trigram index can serve both.
-- **BUG: field-vs-field substring `in` crashes on PostgreSQL** (found
-  2026-11-26). `Family "father.surname in mother.surname"` compiles, but
-  the PostgreSQL SQL contains bare `'%' || ... || '%'` literals next to
-  `%s` placeholders, and psycopg2 reads the literal `%` as a placeholder:
-  `IndexError: list index out of range` in `cursor.execute` (SharedPostgreSQL),
-  a 500 from gramps-web-api's `/api/families/query/`. Repro:
-  `compile_query(spec, Query(select=["handle"], where=cond),
-  dialect=Dialect.POSTGRESQL)` -> SQL has `ILIKE '%' || REPLACE(...`
-  with `params == [50]`. Fix: escape literal `%` as `%%` in SQL
-  rendered for a pyformat driver (or pass the `'%'` pieces as bound
-  parameters), and check `like(...)`'s rendering and any other literal `%`
-  the same way. SQLite (`?` placeholders) is unaffected. The PostgreSQL
-  parity test above would have caught it.
 - **Type in brackets on `events` (and `notes`)** -- `len(events['Census'])`
   is rejected ("a name in brackets ... works on attribute_list,
   event_refs, urls -- not on events['Census']"), so counting a person's

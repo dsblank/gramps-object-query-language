@@ -2160,7 +2160,14 @@ def _check_bindings(sql: str, params: Sequence[Any], what: str) -> None:
     every value reaches the query as a bound parameter, and the only
     inlined literals are internally-generated JSONPath fragments (see
     `_sqlite_handle_ref_path_sql`).
+
+    Nor may SQL text hold a literal `%`, on either dialect: the PostgreSQL
+    drivers turn each `?` into psycopg2's `%s`, and psycopg2 then reads any
+    other `%` as a placeholder too, failing with "list index out of range".
+    A `%` a query needs (a substring test's wildcards) is bound instead.
     """
+    if "%" in sql:
+        raise QueryError(f"internal error: {what} has a literal % in its SQL -- bind it instead: {sql!r}")
     expected = sql.count("?")
     if expected != len(params):
         raise QueryError(
@@ -2663,13 +2670,16 @@ class Contains(Comparison):
             value_sql, value_params = _render_column(
                 self.value, spec, dialect, value="", treeid=treeid
             )
+            # Every `%` is bound, never written into the SQL text: the
+            # PostgreSQL drivers turn `?` into psycopg2's `%s`, which then
+            # reads a literal `%` as a placeholder of its own.
             escaped = (
                 f"REPLACE(REPLACE(REPLACE({value_sql}, '\\', '\\\\'), "
-                f"'%', '\\%'), '_', '\\_')"
+                f"?, ?), '_', '\\_')"
             )
             return (
-                f"{column_sql} {like_op} '%' || {escaped} || '%' ESCAPE '\\'",
-                column_params + value_params,
+                f"{column_sql} {like_op} ? || {escaped} || ? ESCAPE '\\'",
+                column_params + ["%"] + value_params + ["%", "\\%", "%"],
             )
         escaped = (
             self.value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

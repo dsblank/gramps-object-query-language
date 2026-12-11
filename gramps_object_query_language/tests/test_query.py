@@ -1131,7 +1131,7 @@ def test_contains_field_vs_field_postgresql_renders_ilike():
         Query(select=["handle"], where=Contains("surname", FlatColumnRef("given_name"))),
         dialect=Dialect.POSTGRESQL,
     )
-    assert "surname ILIKE '%' || " in sql
+    assert "surname ILIKE ? || " in sql
     assert " LIKE " not in sql
 
 
@@ -1322,9 +1322,11 @@ def test_contains_field_vs_field_sqlite_shape():
         dialect=Dialect.SQLITE,
     )
     assert "REPLACE(REPLACE(REPLACE(given_name" in sql
-    assert "surname LIKE '%' || " in sql
+    assert "surname LIKE ? || " in sql
     assert "ESCAPE '\\'" in sql
-    assert params == [50]  # only the outer treeid param -- no bound pattern
+    # The pattern's `%` pieces are bound, never in the SQL text (see
+    # test_contains_field_vs_field_has_no_literal_percent); then the limit.
+    assert params == ["%", "%", "\\%", "%", 50]
 
 
 def test_contains_field_vs_field_through_relationships_postgresql_shape():
@@ -1340,7 +1342,39 @@ def test_contains_field_vs_field_through_relationships_postgresql_shape():
     # REPLACE/concatenation wrapper around the value side only.
     assert sql.count("SELECT") >= 2
     assert "REPLACE(REPLACE(REPLACE(" in sql
-    assert "LIKE '%' || " in sql
+    assert "LIKE ? || " in sql
+
+
+@pytest.mark.parametrize("dialect", [Dialect.SQLITE, Dialect.POSTGRESQL])
+@pytest.mark.parametrize(
+    "namespace, where_expr",
+    [
+        ("family", "father.surname in mother.surname"),  # through relationships
+        ("person", "given_name in surname"),  # flat columns
+        ("person", "primary_name.first_name in primary_name.surname_list[0].surname"),  # JSON paths
+        ("person", "not (given_name in surname)"),
+        ("person", "any(n.first_name in n.surname_list[0].surname for n in alternate_names)"),
+    ],
+)
+def test_contains_field_vs_field_has_no_literal_percent(namespace, where_expr, dialect):
+    """A field-vs-field substring test binds its `%` wildcards instead of
+    writing them into the SQL: the PostgreSQL drivers turn `?` into
+    psycopg2's `%s`, and psycopg2 then read a literal `%` as a placeholder
+    too ("list index out of range", a 500 in gramps-web-api)."""
+    spec, where = compile_expr(namespace, where_expr)
+    for sql, params in (
+        compile_query(spec, Query(select=["handle"], where=where), dialect=dialect),
+        compile_count_query(spec, Query(where=where), dialect=dialect),
+    ):
+        assert "%" not in sql
+        assert params.count("%") >= 2
+
+
+def test_literal_percent_in_sql_is_an_internal_error():
+    from gramps_object_query_language.query import _check_bindings
+
+    with pytest.raises(QueryError, match="literal %"):
+        _check_bindings("surname LIKE '%' || ?", ["x"], "compiled query")
 
 
 def test_contains_field_vs_field_end_to_end_sqlite_execution():

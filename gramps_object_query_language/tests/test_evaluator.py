@@ -663,6 +663,69 @@ def test_sql_and_evaluator_agree_on_like_and_contains(like_db):
     assert not evaluate_where(db, people["backslash"], Like("surname", "back\\slash"), PERSON)
 
 
+#: (key, substring, text searched): each person's given name is the
+#: substring and their surname the text; each family's father has the
+#: substring as surname and its mother the text. `%`, `_` and `\` in the
+#: substring must match only themselves.
+_FIELD_SUBSTRINGS = (
+    ("case", "MIT", "Smith"),
+    ("percent", "100%", "Paid 100%"),
+    ("percent_wild", "100%", "Paid 1000"),
+    ("underscore", "r_s", "Under_score"),
+    ("underscore_wild", "r_s", "UnderXscore"),
+    ("backslash", "k\\s", "Back\\slash"),
+    ("backslash_wild", "k\\s", "Backslash"),
+    ("absent", "Zed", "Smith"),
+)
+_FIELD_SUBSTRING_MATCHES = {"case", "percent", "underscore", "backslash"}
+
+
+@pytest.fixture(scope="module")
+def field_substring_db():
+    dbman = CLIDbManager(DbState())
+    dirpath, db_name = dbman.create_new_db_cli("_test_evaluator_field_substring", dbid="sqlite")
+    db = make_database("sqlite")
+    db.load(dirpath)
+    handles = {}
+    with DbTxn("setup", db) as trans:
+        for key, substring, text in _FIELD_SUBSTRINGS:
+            person = Person()
+            person.set_primary_name(_name(substring, text))
+            handles[key] = db.add_person(person, trans)
+            father, mother = Person(), Person()
+            father.set_primary_name(_name("F", substring))
+            mother.set_primary_name(_name("M", text))
+            family = Family()
+            family.set_father_handle(db.add_person(father, trans))
+            family.set_mother_handle(db.add_person(mother, trans))
+            handles[f"family_{key}"] = db.add_family(family, trans)
+    yield db, handles
+    db.close()
+    dbman.remove_database(db_name)
+
+
+@pytest.mark.parametrize(
+    "namespace, where_expr",
+    [
+        ("person", "given_name in surname"),
+        ("person", "primary_name.first_name in primary_name.surname_list[0].surname"),
+        ("family", "father.surname in mother.surname"),
+    ],
+)
+def test_sql_and_evaluator_agree_on_field_vs_field_substring(field_substring_db, pg_conn, namespace, where_expr):
+    """A substring test between two fields gives the same rows on SQLite,
+    PostgreSQL and the evaluator, with `%`, `_` and `\\` in the substring
+    matching only themselves. On PostgreSQL it used to fail outright: the
+    SQL held a literal `%`, which psycopg2 read as a placeholder."""
+    db, handles = field_substring_db
+    keys = [key for key, _, _ in _FIELD_SUBSTRINGS]
+    spec = PERSON
+    if namespace == "family":
+        spec = FAMILY
+        handles = {key: handles[f"family_{key}"] for key in keys}
+    _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr, _FIELD_SUBSTRING_MATCHES, pg_conn)
+
+
 # --- CollectionCount / count(...) (Collection cardinality) --------------------
 
 
