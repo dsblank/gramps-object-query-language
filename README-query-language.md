@@ -798,6 +798,19 @@ other name means a custom type someone typed in, like "Tax list", and
 matches only that exact text. `type == 'Census'` is the same query as
 `type.value == EventType.CENSUS`, and runs just as fast.
 
+### Goal: Find families with no father recorded
+
+```
+Family "father == None"
+```
+
+Written on its own, a link such as `father` stands for the record it links
+to, so `father == None` means there's no father at all. It works for every
+link to one record -- `birth`, `parent_families[0]`, a loop's `c` in
+`any(c == ... for c in children)` -- and with a value passed in, it finds
+records linked to a particular person: `father == Env.HOME_PERSON or
+mother == Env.HOME_PERSON`.
+
 ## Things GOQL can't do (yet)
 
 - Anything beyond the patterns shown above -- this is a small, fixed set of

@@ -663,6 +663,42 @@ def test_sql_and_evaluator_agree_on_like_and_contains(like_db):
     assert not evaluate_where(db, people["backslash"], Like("surname", "back\\slash"), PERSON)
 
 
+@pytest.mark.parametrize(
+    "namespace, keys, where_expr, expected",
+    [
+        ("Family", ("family", "childless_family"), "father == '{father}'", {"family"}),
+        ("Family", ("family", "childless_family"), "father == None", {"childless_family"}),
+        ("Family", ("family", "childless_family"), "father != None", {"family"}),
+        ("Family", ("family", "childless_family"), "father in ['{father}', '{mother}']", {"family"}),
+        ("Family", ("family", "childless_family"), "'{mother}' == mother", {"family"}),
+        ("Family", ("family", "childless_family"), "any(c == '{child_steve}' for c in children)", {"family"}),
+        ("Family", ("family", "childless_family"), "len([c for c in children if c != '{child_steve}']) == 1", {"family"}),
+        ("Person", ("father", "mother", "no_birth"), "birth == '{birth_father}'", {"father"}),
+        ("Person", ("father", "mother", "no_birth"), "birth == None", {"mother", "no_birth"}),
+    ],
+)
+def test_sql_and_evaluator_agree_on_bare_links(db_handles, pg_conn, namespace, keys, where_expr, expected):
+    """A link written on its own is its handle, on SQLite, PostgreSQL and
+    the evaluator alike -- including `== None` for no link at all."""
+    db, handles = db_handles
+    spec = FAMILY if namespace == "Family" else PERSON
+    _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr.format(**handles), expected, pg_conn)
+
+
+def test_select_bare_link_returns_its_handle(db_handles):
+    from gramps_object_query_language.query import Dialect, Query, compile_query
+    from gramps_object_query_language.query_lang import parse_select
+
+    db, handles = db_handles
+    select = parse_select(FAMILY, ["handle", "father", "mother"])
+    assert [key for _, key in select] == ["handle", "father", "mother"]
+    sql, params = compile_query(FAMILY, Query(select=[ref for ref, _ in select]), dialect=Dialect.SQLITE)
+    db.dbapi.execute(sql, params)
+    rows = {row[0]: tuple(row[1:]) for row in db.dbapi.fetchall()}
+    assert rows[handles["family"]] == (handles["father"], handles["mother"])
+    assert rows[handles["childless_family"]] == (None, None)
+
+
 #: (key, substring, text searched): each person's given name is the
 #: substring and their surname the text; each family's father has the
 #: substring as surname and its mother the text. `%`, `_` and `\` in the

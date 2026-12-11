@@ -250,8 +250,7 @@ A field reference is a dotted/indexed path: `gender`, `primary_name.surname_list
   | `Citation`| `source` -> `Source`   | `source_handle` |
   | `Place`   | `enclosed_by` -> `Place` | the place that encloses this one (e.g. a city's county) |
 
-  A relationship name needs something after it (`birth.date`, not just
-  `birth`), and chains freely -- `birth.place.title` is `Person` ->
+  A relationship name chains freely -- `birth.place.title` is `Person` ->
   (birth) `Event` -> (place) `Place` -> `title`. `enclosed_by` is
   self-referencing, so it chains with itself too --
   `enclosed_by.enclosed_by.title` reaches two levels up (a city's *state*,
@@ -264,6 +263,25 @@ A field reference is a dotted/indexed path: `gender`, `primary_name.surname_list
   Citation "source.title == 'Census Records'"
   Place "enclosed_by.title == 'Cook County'"
   ```
+
+Written on its own, a relationship is the handle of the record it links
+to, as if `.handle` followed it: `father` is `father.handle`. So
+`father == Env.HOME_PERSON` finds the families where the home person is
+the father, `father == None` the families with no father recorded, and
+`select: ["father"]` returns the father's handle under the key `father`.
+The same goes for every other way of naming one linked record: an entry
+of a collection (`parent_families[0]`), one picked from a loop
+(`[f for f in parent_families][0]`), `referrer`, and a loop variable over
+records (`any(c == Env.ACTIVE for c in children)`). A loop variable over
+entries stored inside the record (`alternate_names`, `child_refs`) has
+no handle, so it still needs a field after it.
+
+```python
+Family "father == Env.HOME_PERSON or mother == Env.HOME_PERSON"
+Family "father == None"
+Person "parent_families[0].father in Env.BOOKMARKS"
+Family "any(c == Env.ACTIVE for c in children)"
+```
 
 That's seven relationship links registered today, in total -- every example
 in [Genealogy examples](#genealogy-examples) below exercises at least one of
@@ -1048,7 +1066,7 @@ bookmarked, a cutoff date. Pass them as `env` to `parse_expr`,
 
 ```python
 compile_expr("Person", "handle == Env.HOME_PERSON", env={"HOME_PERSON": "GNUJQCL9MD64AM56OH"})
-compile_expr("Family", "father.handle == Env.HOME or mother.handle == Env.HOME", env={"HOME": "GNUJQCL9MD64AM56OH"})
+compile_expr("Family", "father == Env.HOME or mother == Env.HOME", env={"HOME": "GNUJQCL9MD64AM56OH"})
 compile_expr("Event", "handle in Env.BOOKMARKS", env={"BOOKMARKS": ["a1b2...", "c3d4..."]})
 compile_expr("Note", "Env.WORD in text.string", env={"WORD": "census"})
 ```
@@ -1057,7 +1075,7 @@ compile_expr("Note", "Env.WORD in text.string", env={"WORD": "census"})
 Person "handle == Env.HOME_PERSON"
 Person "handle in Env.BOOKMARKS"
 Person "handle not in Env.BOOKMARKS"
-Family "father.handle == Env.HOME or mother.handle == Env.HOME"
+Family "father == Env.HOME or mother == Env.HOME"
 ```
 
 An `Env` value can go anywhere a literal can: either side of a comparison,
@@ -1100,8 +1118,8 @@ when it runs rather than when it was written:
   default person, a home place, a tag the team uses for "to do":
 
   ```python
-  Family "father.handle == Env.HOME_PERSON or mother.handle == Env.HOME_PERSON"
-  Event "place.handle == Env.HOME_PLACE"
+  Family "father == Env.HOME_PERSON or mother == Env.HOME_PERSON"
+  Event "place == Env.HOME_PLACE"
   Person "any(t.name == Env.TODO_TAG for t in tags)"
   ```
 
@@ -1110,7 +1128,7 @@ when it runs rather than when it was written:
   then works on whatever is selected:
 
   ```python
-  Family "any(c.handle == Env.ACTIVE for c in children)"
+  Family "any(c == Env.ACTIVE for c in children)"
   Person "handle in Env.SELECTION and len(citations) == 0"
   Note "handle not in Env.VISITED"
   ```

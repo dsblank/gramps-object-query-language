@@ -1162,6 +1162,7 @@ def _results(
     """The candidates that complete `prefix`, as sorted result dicts."""
     seen = set()
     results = []
+    alone = []  # bare links, added last so a column of the same name keeps its kind
     for name, kind, detail in candidates:
         if not name.startswith(prefix):
             continue
@@ -1170,11 +1171,23 @@ def _results(
             # Tab shows there's more (`primary_name.date` -> `date.`,
             # `any` -> `any(`). Deduplicated after this, so a name that's
             # two things keeps both continuations (`Date(` and `Date.`).
-            name += _continuation(name, kind, detail, bindings.get(name), env)
+            # A link to one record can also end here, as its handle
+            # (`father`, `c` in a loop over records), so it keeps its bare
+            # form beside `father.`, as `place` does on an Event.
+            binding = bindings.get(name)
+            if kind == "relationship" or (
+                kind == "variable" and binding is not None and binding[0] in ("namespace", "referrers")
+            ):
+                alone.append((name, kind, detail))
+            name += _continuation(name, kind, detail, binding, env)
         if name in seen:
             continue
         seen.add(name)
         results.append({"name": name, "kind": kind, "detail": detail, "start": start})
+    for name, kind, detail in alone:
+        if name not in seen:
+            seen.add(name)
+            results.append({"name": name, "kind": kind, "detail": detail, "start": start})
     results.sort(key=lambda item: (item["name"].lower(), item["name"]))
     return results
 

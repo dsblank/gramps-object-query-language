@@ -753,12 +753,76 @@
       "namespace": "Person",
       "source": "birth",
       "expect": [
+        "birth",
         "birth.",
         "birth_ref_index"
       ],
       "kind": {
+        "birth": "relationship",
         "birth.": "relationship"
       }
+    },
+    {
+      "namespace": "Family",
+      "source": "father",
+      "expect": [
+        "father",
+        "father.",
+        "father_handle"
+      ],
+      "kind": {
+        "father": "relationship"
+      }
+    },
+    {
+      "namespace": "Family",
+      "source": "father ",
+      "contains": [
+        "==",
+        "!=",
+        "in",
+        "not"
+      ]
+    },
+    {
+      "namespace": "Person",
+      "source": "parent_families[0].father",
+      "expect": [
+        "father",
+        "father.",
+        "father_handle"
+      ]
+    },
+    {
+      "namespace": "Family",
+      "source": "any(c for c in children if c",
+      "contains": [
+        "c",
+        "c."
+      ],
+      "kind": {
+        "c": "variable"
+      }
+    },
+    {
+      "namespace": "Person",
+      "source": "any(n for n in alternate_names if n",
+      "contains": [
+        "n."
+      ],
+      "excludes": [
+        "n"
+      ]
+    },
+    {
+      "namespace": "Person",
+      "source": "any(r for r in child_refs if r",
+      "contains": [
+        "r."
+      ],
+      "excludes": [
+        "r"
+      ]
     },
     {
       "namespace": "Person",
@@ -1457,6 +1521,7 @@
       "namespace": "Event",
       "source": "any(r for r in event_refs if r.referrer",
       "expect": [
+        "referrer",
         "referrer."
       ]
     },

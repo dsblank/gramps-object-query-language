@@ -1418,11 +1418,11 @@ def test_nested_any_comprehension_shadowed_loop_variable_still_resolves():
     assert sugar == plain
 
 
-def test_any_comprehension_bare_loop_variable_comparison_rejected():
-    # "c == 1" has no equivalent -- where_expr conditions are always a
-    # field path, never a comparison against "the whole related object".
-    with pytest.raises(QueryLangError):
-        parse_expr("family", "any(c == 1 for c in children)")
+def test_any_comprehension_bare_loop_variable_over_entries_rejected():
+    # A loop over entries stored inside the record (not records) has no
+    # handle for "n" alone to mean.
+    with pytest.raises(QueryError, match=r"^n is a Name stored inside its record, not a record with a handle -- use one of its fields, as n\.<field>"):
+        compile_expr_for_spec(PERSON, "any(n == 'x' for n in alternate_names)")
 
 
 def test_any_comprehension_tuple_target_rejected():
@@ -2310,9 +2310,10 @@ def test_where_expr_rejects_unknown_field():
         compile_expr_for_spec(PERSON, "primary_name.frist_name == 'x'")
 
 
-def test_parse_select_rejects_bare_relationship_name():
-    with pytest.raises(QueryLangError):
-        parse_select(PERSON, ["birth"])
+def test_parse_select_bare_relationship_name_is_its_handle():
+    [(ref, key)] = parse_select(PERSON, ["birth"])
+    assert key == "birth"
+    assert ref == parse_select(PERSON, ["birth.handle"])[0][0]
 
 
 def test_parse_select_rejects_duplicate_keys():
@@ -2741,7 +2742,6 @@ def test_indexed_collection_hop_resolves_like_a_relationship():
 @pytest.mark.parametrize(
     "entry, message",
     [
-        ("parent_families[0]", "use parent_families[0].<field>"),
         ("child_refs[0].frel", "child_refs is a collection, not a field, and its entries can't be picked by number"),
         ("backlinks[0].handle", "backlinks is a collection, not a field"),
         ("parent_families.father.surname", "parent_families is a collection of Family records, not a field -- read one of them as parent_families[0]"),
@@ -2750,6 +2750,66 @@ def test_indexed_collection_hop_resolves_like_a_relationship():
 def test_indexed_collection_hop_rejects(entry, message):
     with pytest.raises(QueryLangError, match=message.replace("[", r"\[").replace("]", r"\]").replace(".", r"\.")):
         parse_select(PERSON, [entry])
+
+
+# --- a link to one record, written on its own: its handle -----------------------
+
+#: (namespace, bare, spelled out): each bare form means the same as `.handle`
+#: after it, as a bare `place` on an Event is that place's handle.
+_BARE_LINKS = [
+    ("Family", "father", "father.handle"),
+    ("Person", "birth", "birth.handle"),
+    ("Person", "parent_families[0]", "parent_families[0].handle"),
+    ("Person", "parent_families[0].father", "parent_families[0].father.handle"),
+    ("Person", "siblings[1]", "siblings[1].handle"),
+    ("Person", "[f for f in parent_families][0]", "[f for f in parent_families][0].handle"),
+    ("Person", "[f for f in parent_families if f.father == 'h'][0].mother", "[f for f in parent_families if f.father.handle == 'h'][0].mother.handle"),
+    ("Note", "backlinks['Person']", "backlinks['Person'].handle"),
+]
+
+#: Loop forms, where only `where` applies.
+_BARE_LOOP_LINKS = [
+    ("Family", "any(c == 'h' for c in children)", "any(c.handle == 'h' for c in children)"),
+    ("Family", "any(c in ['h', 'i'] for c in children)", "any(c.handle in ['h', 'i'] for c in children)"),
+    ("Family", "len([c for c in children if c != 'h']) > 1", "len([c for c in children if c.handle != 'h']) > 1"),
+    ("Person", "any(f.father == 'h' for f in parent_families)", "any(f.father.handle == 'h' for f in parent_families)"),
+    ("Note", "any(p == 'h' for p in backlinks['Person'])", "any(p.handle == 'h' for p in backlinks['Person'])"),
+    ("Event", "any(r.referrer == 'h' for r in event_refs)", "any(r.referrer.handle == 'h' for r in event_refs)"),
+    ("Person", "any(r.referrer == 'h' for r in child_refs)", "any(r.referrer.handle == 'h' for r in child_refs)"),
+    ("Family", "count(children, handle != 'h') > 0", "count(children, handle != 'h') > 0"),
+]
+
+
+@pytest.mark.parametrize("namespace, bare, spelled", _BARE_LINKS)
+@pytest.mark.parametrize(
+    "condition",
+    ["{} == 'h'", "{} != 'h'", "{} == None", "{} != None", "{} in ['h', 'i']", "{} not in ['h']", "'h' == {}", "{} == Env.H"],
+)
+def test_bare_link_means_its_handle_in_where(namespace, bare, spelled, condition):
+    # repr: `Not`/`Exists` compare by identity.
+    env = {"H": "h"}
+    assert repr(compile_expr(namespace, condition.format(bare), env)) == repr(
+        compile_expr(namespace, condition.format(spelled), env)
+    )
+
+
+@pytest.mark.parametrize("namespace, bare, spelled", _BARE_LINKS)
+def test_bare_link_means_its_handle_in_select_and_order_by(namespace, bare, spelled):
+    spec = resolve_namespace(namespace)
+    assert parse_select(spec, [f"{bare} as v"]) == parse_select(spec, [f"{spelled} as v"])
+    [(ref, key)] = parse_select(spec, [bare])
+    assert ref == parse_select(spec, [spelled])[0][0]
+    assert key == bare
+    assert parse_order_by(spec, [f"-{bare}"]) == parse_order_by(spec, [f"-{spelled}"])
+
+
+@pytest.mark.parametrize("namespace, bare, spelled", _BARE_LOOP_LINKS)
+def test_bare_loop_variable_means_its_handle(namespace, bare, spelled):
+    assert repr(compile_expr(namespace, bare)) == repr(compile_expr(namespace, spelled))
+
+
+def test_bare_link_select_key_is_the_link_name():
+    assert [key for _, key in parse_select(FAMILY, ["father", "mother"])] == ["father", "mother"]
 
 
 # --- [x.f for x in rel if cond][n] ---------------------------------------------
@@ -2770,7 +2830,6 @@ def test_picked_entry_parses_in_select_where_and_order_by():
 @pytest.mark.parametrize(
     "entry, message",
     [
-        ("[f for f in parent_families][0]", "add a field after it"),
         ("[b for b in backlinks][0].handle", "can't take one entry of 'backlinks'"),
         ("[a.value for a in attribute_list][-1]", "an index is a number from 0"),
         ("[len(a) for a in attribute_list][0]", "collect the loop variable or a field of it"),
@@ -3148,7 +3207,6 @@ def test_referrer_resolves_per_type():
 @pytest.mark.parametrize(
     "namespace, expr, message",
     [
-        ("Event", "any(r.referrer == 'x' for r in event_refs)", "not a value on its own"),
         ("Event", "any(r.referrer.nosuch == 'x' for r in event_refs)", "isn't a field of a Person or Family"),
         # child_refs' referrer is always a Family.
         ("Person", "any(r.referrer.primary_name.first_name == 'x' for r in child_refs)", "unknown field 'primary_name' on Family"),
@@ -3200,7 +3258,6 @@ def test_typed_backlinks_spellings(short, long):
     [
         ("any(backlinks['Persn'])", r"'Persn' isn't a kind of record \(known: Citation, Event"),
         ("backlinks['Persn'].gramps_id == 'x'", "'Persn' isn't a kind of record"),
-        ("backlinks['Person'] == None", r"backlinks\['Person'\] is a Person record, not a value on its own"),
         ("any(p.nosuch == 1 for p in backlinks['Person'])", "unknown field 'nosuch' on Person"),
     ],
 )

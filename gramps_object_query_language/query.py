@@ -1530,11 +1530,7 @@ def _resolve_indexed_collection_hop(
         or collection.backlink_class is not None
     ):
         return None
-    if not rest:
-        raise QueryError(
-            f"{head}[{index}] is a {collection.target.table} record, not a value on "
-            f"its own -- use {head}[{index}].<field>, e.g. {head}[{index}].gramps_id"
-        )
+    rest = rest or ["handle"]  # `parent_families[0]` alone: its handle
     if collection.via_chain:
         # `siblings[1]`: the second of them, in handle order.
         return RelatedObject(
@@ -1555,6 +1551,33 @@ def _resolve_indexed_collection_hop(
     )
 
 
+#: What a loop variable written on its own (`c` in
+#: `any(c == Env.HOME_PERSON for c in children)`) becomes once query_lang.py
+#: drops the loop variable from its loop's condition: the entry itself,
+#: `_self:c`, keeping the name for error messages. The leading underscore
+#: keeps it from ever being a Gramps field.
+SELF = "_self"
+
+
+def self_name(variable: str) -> str:
+    """The path segment standing for loop variable `variable` on its own."""
+    return f"{SELF}:{variable}"
+
+
+def _self_handle(spec: ObjectTypeSpec, variable: str) -> str:
+    """A loop's entry written on its own: its handle, when the loop runs
+    over records (`children`, `backlinks['Person']`); an error otherwise
+    (`alternate_names`, `event_ref_list`), whose entries are stored inside
+    a record and have no handle."""
+    if spec.table and spec.element_base_column is None:
+        return "handle"
+    fields = ", ".join(sorted(f for f in _schema_properties(spec.cls.get_schema()) if not f.startswith("_")))
+    raise QueryError(
+        f"{variable} is {_a(_record_name(spec))} stored inside its record, not a record "
+        f"with a handle -- use one of its fields, as {variable}.<field> ({fields})"
+    )
+
+
 def resolve_column_path(
     spec: ObjectTypeSpec, segments: Sequence[Union[str, int]], base_column: str = "json_data"
 ) -> ColumnRef:
@@ -1572,9 +1595,14 @@ def resolve_column_path(
     funnel through this one resolver, so a path means the same thing
     everywhere it's written.
 
-    A relationship name with nothing after it (`segments == ("birth",)`)
-    is rejected explicitly -- there's no value to return for "the related
-    row itself", only for a field of it.
+    A link to one record with nothing after it -- a relationship
+    (`father`, `birth`), a collection entry (`parent_families[0]`),
+    `referrer`, or a loop variable over records (`self_name`) -- means that
+    record's handle, as if `.handle` followed it. It's the value such a link
+    holds, so `father == Env.HOME_PERSON` and `select: ["father"]` work just
+    as `place == ...` and `select: ["place"]` do on an Event, where `place`
+    happens to be a stored column (AGENTS.md: things that look the same work
+    the same).
 
     `base_column` is almost always left at its default -- the one exception
     is `any(path, condition)`/`len(path, condition)`'s own condition, whose
@@ -1587,6 +1615,8 @@ def resolve_column_path(
     if not segments:
         raise QueryError("empty column path")
     head, *rest = segments
+    if isinstance(head, str) and head.startswith(f"{SELF}:") and not rest:
+        return _self_handle(spec, head[len(SELF) + 1:])
     if head == "referrer" and spec.referrers:
         return _resolve_referrer(spec, rest)
     # Checked before the relationship branch below: a handful of names
@@ -1602,14 +1632,8 @@ def resolve_column_path(
         return head
     relationships = _RELATIONSHIPS.get(spec.table, {})
     if isinstance(head, str) and head in relationships:
-        if not rest:
-            target = _record_name(relationships[head][0])
-            raise QueryError(
-                f"{head} is a link to {_a(target)} record, not a value on its own -- "
-                f"use one of its fields (e.g. {head}.gramps_id), or {head}.handle == None "
-                f"to find where there is none"
-            )
         target_spec, handle_ref = relationships[head]
+        rest = rest or ["handle"]  # `father` alone: father.handle
         field = resolve_column_path(target_spec, rest, base_column)
         return RelatedObject(name=head, target=target_spec, handle_ref=handle_ref, field=field)
     indexed = _resolve_indexed_collection_hop(spec, segments, base_column)
@@ -1629,11 +1653,7 @@ def _resolve_referrer(spec: ObjectTypeSpec, rest: Sequence[Union[str, int]]) -> 
     """`referrer.<rest>`, resolved on each type the link entry can be
     stored in (see `Referrer`). An error only when it exists on none."""
     names = " or ".join(referrer.cls.__name__ for referrer in spec.referrers)
-    if not rest:
-        raise QueryError(
-            f"referrer is the {names} holding this entry, not a value on its own -- "
-            f"use referrer.<field>, e.g. referrer.gramps_id"
-        )
+    rest = rest or ["handle"]  # `referrer` alone: the holder's handle
     fields: List[Tuple[ObjectTypeSpec, Optional[ColumnRef]]] = []
     first_error: Optional[QueryError] = None
     for referrer in spec.referrers:
