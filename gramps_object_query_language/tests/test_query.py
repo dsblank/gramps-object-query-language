@@ -454,10 +454,9 @@ def test_resolve_column_path_empty_raises():
         resolve_column_path(PERSON, [])
 
 
-def test_resolve_column_path_bare_relationship_name_rejected():
-    # "birth" alone isn't a value -- needs a further path.
-    with pytest.raises(QueryError):
-        resolve_column_path(PERSON, ["birth"])
+def test_resolve_column_path_bare_relationship_name_is_its_handle():
+    # "birth" alone is the birth event's handle, as "birth.handle" is.
+    assert resolve_column_path(PERSON, ["birth"]) == resolve_column_path(PERSON, ["birth", "handle"])
 
 
 def test_resolve_column_path_birth_date_shape():

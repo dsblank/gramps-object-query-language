@@ -200,6 +200,7 @@ from .query import (
     resolve_length_path,
     resolve_ref_string,
     _schema_properties,
+    self_name,
     unwrap_ref,
     walk_schema,
 )
@@ -1465,9 +1466,9 @@ class _BoundNameStripper(ast.NodeTransformer):
     a symbol table).
 
     A bare reference to `bound_name` with nothing after it (`c == x`, `c in
-    [...]`) has no equivalent -- `where_expr` conditions are always a field
-    path, never "the whole related object" -- so that's rejected with a
-    clear error rather than silently dropped.
+    [...]`) becomes `self_name(c)`, the entry itself: its handle when the loop runs
+    over records, an error when it runs over entries stored inside a record
+    (see `query.py`'s `_self_handle`).
 
     Reusing the same loop-variable name at two nesting levels (`any(any(c.a
     == 1 for c in c.rel) for c in top)`) works correctly without this class
@@ -1504,11 +1505,7 @@ class _BoundNameStripper(ast.NodeTransformer):
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         if node.id == self.bound_name:
-            raise QueryLangError(
-                f"'{self.bound_name}' can only be used as '{self.bound_name}.field', "
-                f"never compared directly (there's no whole-object comparison in "
-                f"where_expr, only field paths): {_show(node)}"
-            )
+            return ast.copy_location(ast.Name(id=self_name(self.bound_name), ctx=ast.Load()), node)
         return node
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -2554,18 +2551,8 @@ def _pick_from_json(payload: dict, spec: ObjectTypeSpec) -> ColumnRef:
         condition = (
             where_list_to_ast(payload["where"], collection.target) if "where" in payload else None
         )
-        if not field:
-            if collection.backlink_class is not None:
-                raise QueryError(
-                    f"{name} is a {collection.backlink_class} record, not a value on its "
-                    f"own -- add a field after it, e.g. {name}.gramps_id, or test whether "
-                    f"there is one with any({name})"
-                )
-            raise QueryError(
-                f"an entry of {name} is {'an' if collection.target.cls.__name__[0] in 'AEIOU' else 'a'} "
-                f"{collection.target.cls.__name__} record, not a value on its own -- "
-                f"add a field after it, e.g. [...][{index}].gramps_id"
-            )
+        # `[f for f in parent_families][0]` alone: that family's handle.
+        field = field or ("handle",)
         return RelatedObject(
             name=f"{name}[...]",
             target=collection.target,
@@ -3082,7 +3069,9 @@ def parse_select_entry(
     `as <key>` to name it in the response.
 
     Without an alias the key is `default_ref_key`'s canonical spelling of
-    the reference, which for every path is the path text itself. A
+    the reference, which for every path is the path text itself (a link
+    written on its own, `birth`, keeps that spelling rather than the
+    `birth.handle` it means). A
     `count(...)` entry has no path to derive a name from, so it falls back
     to its own source text (`"count(events)"`); an explicit alias is the
     way to get a tidier key than that.
@@ -3132,7 +3121,10 @@ def parse_select_entry(
     if alias is not None:
         return ref, alias
     try:
-        return ref, default_ref_key(ref)
+        key = default_ref_key(ref)
+        # A link written on its own (`birth`) means `birth.handle`, but its
+        # key is what was written, as `place`'s is on an Event.
+        return ref, text if key == f"{text}.handle" else key
     except QueryError:
         # No path to name it after (a `count(...)` entry) -- fall back to
         # the entry's own text, whitespace-normalized. Not pretty as a

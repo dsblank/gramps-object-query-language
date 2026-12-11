@@ -43,7 +43,7 @@ CASES = [
     ("Person", "child_refs[0].frel.value == 1", "child_refs is a collection, not a field, and its entries can't be picked by number"),
     ("Event", "event_refs[0].role.value == 1", "event_refs is a collection, not a field"),
     ("Person", "backlinks[0]._class == 'x'", "backlinks is a collection, not a field"),
-    ("Person", "birth == None", "birth is a link to an Event record, not a value on its own"),
+    ("Person", "any(n == 'x' for n in alternate_names)", "n is a Name stored inside its record, not a record with a handle"),
     ("Person", "events", "'events' is one of Person's collections, not a condition on its own"),
     ("Person", "surname", "'surname' is a value, not a condition"),
     # Things GOQL doesn't have.
@@ -76,7 +76,6 @@ CASES = [
     # Loops and picks.
     ("Person", "any(e for e in events for f in families)", None),
     ("Person", "any(a.value == 'x' for a in f.father.attribute_list)", None),
-    ("Person", "[e for e in events][0] == 1", "an entry of events is an Event record, not a value on its own"),
     ("Person", "[e for e in events][-1].gramps_id == 'x'", None),
     ("Person", "surname[-1] == 'x'", "surname[-1]: an index is a number from 0, e.g. [0] for the first"),
     ("Person", "len([n.surname_list[0].surname for n in alternate_names]) > 1", "n.surname_list[0].surname: a field to count can't go through an index ([0]) yet"),
@@ -109,7 +108,6 @@ def test_message(namespace, expr, expected):
     [
         ("surnam", "invalid select entry 'surnam': unknown field 'surnam' on Person (did you mean 'surname'?)"),
         ("events", "invalid select entry 'events': events is a collection of Event records, not a field"),
-        ("[e for e in events][0]", "invalid select entry '[e for e in events][0]': an entry of events is an Event record"),
         ("surname ==", "could not parse select entry, it ends too early"),
     ],
 )

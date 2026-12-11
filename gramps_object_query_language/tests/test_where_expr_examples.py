@@ -1490,9 +1490,35 @@ def test_env_empty_list_matches_nothing_and_not_matches_everything(db):
 
 def test_env_through_a_relationship(db):
     # The family whose father is dad1.
+    assert run(db, "Family", "father == Env.HOME or mother == Env.HOME", env={"HOME": "dad1"}) == [
+        ("fam1",),
+    ]
+    # Spelled out with .handle, the same.
     assert run(db, "Family", "father.handle == Env.HOME or mother.handle == Env.HOME", env={"HOME": "dad1"}) == [
         ("fam1",),
     ]
+
+
+def test_relationship_on_its_own_is_its_handle(db):
+    # Both families here have a father.
+    assert run(db, "Family", "father == Env.HOME_PERSON or mother == Env.HOME_PERSON", env={"HOME_PERSON": "mom1"}) == [
+        ("fam1",),
+    ]
+    assert run(db, "Family", "father == None") == []
+    assert run(db, "Family", "any(c == Env.ACTIVE for c in children)", env={"ACTIVE": "kid1"}) == [("fam1",)]
+    db.execute(
+        "UPDATE person SET json_data = json_set(json_data, '$.parent_family_list', "
+        "json_array('fam1')) WHERE handle = 'kid1'"
+    )
+    try:
+        assert run(db, "Person", "parent_families[0].father in Env.BOOKMARKS", env={"BOOKMARKS": ["dad1"]}) == [
+            ("kid1",)
+        ]
+    finally:
+        db.execute(
+            "UPDATE person SET json_data = json_remove(json_data, '$.parent_family_list') "
+            "WHERE handle = 'kid1'"
+        )
 
 
 def test_env_quotes_are_just_characters(db):
