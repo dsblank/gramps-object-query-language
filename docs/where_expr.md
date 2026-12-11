@@ -1173,8 +1173,8 @@ expression calls by name:
 Person "handle in ancestors(gramps_id='I0001')"
 Person "handle in descendants(handle=Env.HOME_PERSON, generations=4)"
 Family "father in ancestors(gramps_id='I0001') and len(children) == 0"
-Event  "place in within(gramps_id='P0042')"
-Person "any(e.place in within(gramps_id='P0042') for e in events)"
+Event  "place in enclosed_by(gramps_id='P0042')"
+Person "any(e.place in enclosed_by(gramps_id='P0042') for e in events)"
 ```
 
 GOQL itself has no such functions and knows nothing about what one
@@ -1215,7 +1215,7 @@ How a call is written:
   `len([...])`, `select` and `order_by`, on SQLite, PostgreSQL and the
   Python evaluator alike. An empty answer matches nothing.
 - **The left side must link to the kind of record returned**:
-  `handle in within(...)` on a Person, or `gramps_id in ancestors(...)`,
+  `handle in enclosed_by(...)` on a Person, or `gramps_id in ancestors(...)`,
   is an error rather than a test that quietly matches nothing.
 - A call anywhere else -- on its own, after `==`, in `len(...)`, as a
   loop's list -- is an error that says to use it with `in`.
@@ -1226,8 +1226,18 @@ people; give fewer generations"); its message reaches the person who
 wrote the query unchanged, as a `QueryLangError`.
 
 A function's name can't be one GOQL already uses: a GOQL function, `Env`,
-or any field, link or list name on any record (so not `enclosed_by`,
-which is a Place field). Declaring one is a `ValueError`.
+or any field or list name on any record (`gramps_id`, `children`).
+Declaring one is a `ValueError`.
+
+It can share a **link's** name (`father`, `birth`, `place`,
+`enclosed_by`), since a call and a link never look alike: with an
+`enclosed_by(...)` function giving every place inside another,
+`enclosed_by.title` and `enclosed_by == ...` are still the link to the
+place directly above, and `handle in enclosed_by(gramps_id='P0042')` is
+the function. Only after `in` could the two be confused: there
+`handle in enclosed_by`, without the parentheses, is an error saying to
+call it, rather than (as it is with no such function) a test of whether
+this handle is part of the link's text.
 
 **Privacy is the function's job**, since GOQL can't see inside it. It
 should read through the same (proxy) database the query runs against,
