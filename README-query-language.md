@@ -826,6 +826,20 @@ result is a list of people, used with `in` like a list you wrote out, so it
 works anywhere a list does: `father in ancestors(gramps_id='I0003')` finds
 the families those people fathered.
 
+### Goal: Find everyone born anywhere in a county
+
+In the Person view:
+
+> "birth.place in enclosed_by(gramps_id='P0042')"
+
+`enclosed_by(...)`, where the app supplies it, gives every place inside
+another at any depth: the county's towns, the villages in those towns, and
+so on. It shares its name with a place's `enclosed_by` link, which is
+only the place directly above, and the two don't mix up: with the
+parentheses it's the function, and without them (`enclosed_by.title ==
+'Cook County'`) the link. Only after `in` must the parentheses be there,
+since `handle in enclosed_by` on its own is almost certainly a mistake.
+
 ## Things GOQL can't do (yet)
 
 - Anything beyond the patterns shown above -- this is a small, fixed set of

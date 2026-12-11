@@ -29,7 +29,7 @@ replaced by its value. So a call works wherever a list after `in` works:
 
     handle in ancestors(gramps_id='I0001')
     father in descendants(handle=Env.HOME_PERSON, generations=4)
-    any(e.place in within(gramps_id='P0042') for e in events)
+    any(e.place in enclosed_by(gramps_id='P0042') for e in events)
 
 The starting record is always named, by `gramps_id=` or by `handle=`, and
 so every other argument is named too (Python puts named arguments last).

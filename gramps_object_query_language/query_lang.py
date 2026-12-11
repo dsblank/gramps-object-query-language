@@ -2160,17 +2160,45 @@ def _path_names() -> set:
     return names
 
 
+def _link_names() -> set:
+    """The names that are only ever a link to one record (`father`,
+    `enclosed_by`, Event's `place`), never a plain field or list: each
+    use of one, in any namespace, is the link or the handle it's stored as.
+    A function may share such a name (`enclosed_by(gramps_id='P0001')`,
+    every place inside, beside the `enclosed_by` link, the one directly
+    above), since a call and a path never look alike -- except after `in`,
+    which `_check_uncalled_functions` refuses."""
+    links: Dict[str, set] = {}
+    for spec in _NAMES.values():
+        for name in _RELATIONSHIPS.get(spec.table, {}):
+            links.setdefault(name, set()).add(spec.table)
+    names = set()
+    for name, tables in links.items():
+        if name in ("referrer", "backlinks", ENV_NAME):
+            continue
+        if all(
+            spec.table in tables or (
+                name not in spec.columns
+                and name not in _schema_properties(spec.cls.get_schema())
+            )
+            for spec in _NAMES.values()
+        ) and not any(name in _COLLECTIONS.get(spec.table, {}) for spec in _NAMES.values()):
+            names.add(name)
+    return names
+
+
 def check_function_declaration(function: Any) -> None:
     """Refuses a `QueryFunction` that would make GOQL ambiguous: a name that
-    is already a GOQL function or a field (`enclosed_by`), a kind of record
-    GOQL doesn't know, or a parameter declared twice. A programming error,
-    so `ValueError`."""
+    is already a GOQL function or a field or list (`gramps_id`, `children`),
+    a kind of record GOQL doesn't know, or a parameter declared twice. A
+    link's name is allowed (see `_link_names`). A programming error, so
+    `ValueError`."""
     name = function.name
     if not isinstance(name, str) or not name.isidentifier() or name.startswith("_") or keyword.iskeyword(name):
         raise ValueError(f"QueryFunction name {name!r}: not a plain name")
     if name in _FUNCTION_NAMES or name in _INTERNAL_CALLS or name in _INSTEAD_OF:
         raise ValueError(f"QueryFunction name {name!r} is already a GOQL function name")
-    if name in _path_names():
+    if name in _path_names() and name not in _link_names():
         raise ValueError(
             f"QueryFunction name {name!r} is already a field, link or list name in GOQL; "
             f"a function by that name would make {name} mean two things"
@@ -2365,10 +2393,31 @@ def _substitute(
     node = _substitute_env(node, env)
     by_name = _function_map(functions)
     if by_name:
+        _check_uncalled_functions(node, by_name)
         node = ast.fix_missing_locations(_FunctionSubstituter(by_name).visit(node))
         _check_function_lists(node)
         _mark_stored_lists(node)
     return node
+
+
+def _check_uncalled_functions(node: ast.AST, by_name: Mapping[str, Any]) -> None:
+    """Refuses `in enclosed_by` without the call, when `enclosed_by` is
+    also a function: there the link (one handle) would be tested as text,
+    `handle in enclosed_by` quietly meaning "is this handle part of that
+    one" -- surely a forgotten `(...)`. Elsewhere the name is plainly the
+    link (`enclosed_by == ...`, `enclosed_by.title`). Without functions
+    nothing changes, as before."""
+    for compare in ast.walk(node):
+        if not isinstance(compare, ast.Compare):
+            continue
+        for op, right in zip(compare.ops, compare.comparators):
+            if isinstance(op, (ast.In, ast.NotIn)) and isinstance(right, ast.Name) and right.id in by_name:
+                function = by_name[right.id]
+                example_id = _EXAMPLE_IDS.get(function.start, "X0001")
+                raise QueryLangError(
+                    f"after `in`, {right.id} needs its parentheses: {right.id}(gramps_id='{example_id}') "
+                    f"is the function; {right.id} on its own is a link to one record, not a list"
+                )
 
 
 def _mark_stored_lists(node: ast.AST, negated: bool = False) -> None:

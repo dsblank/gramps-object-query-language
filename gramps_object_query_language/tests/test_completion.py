@@ -40,7 +40,8 @@ FUNCTIONS = [
         lambda **arguments: [],
         "People above, by generations",
     ),
-    QueryFunction("within", "Place", (), "Place", lambda **arguments: [], "Places inside"),
+    # Shares the name of Place's `enclosed_by` link, as gramps-web-api's does.
+    QueryFunction("enclosed_by", "Place", (), "Place", lambda **arguments: [], "Places inside"),
 ]
 
 

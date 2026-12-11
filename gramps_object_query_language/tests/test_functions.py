@@ -356,8 +356,6 @@ def _declare(name="ancestors", start="Person", params=(), returns="Person"):
         ({"name": "len"}, "already a GOQL function name"),
         ({"name": "upper"}, "already a GOQL function name"),
         ({"name": "children"}, "already a field, link or list name"),
-        ({"name": "enclosed_by"}, "already a field, link or list name"),
-        ({"name": "father"}, "already a field, link or list name"),
         ({"name": "surname"}, "already a field, link or list name"),
         ({"name": "Env"}, "already a field, link or list name"),
         ({"name": "_private"}, "not a plain name"),
@@ -371,6 +369,63 @@ def _declare(name="ancestors", start="Person", params=(), returns="Person"):
 def test_declarations_that_would_be_ambiguous_are_refused(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _declare(**kwargs)
+
+
+@pytest.mark.parametrize("name", ["enclosed_by", "father", "mother", "birth", "death", "place", "source"])
+def test_a_function_can_share_a_links_name(name):
+    _declare(name=name)
+
+
+def _enclosed_by():
+    return QueryFunction("enclosed_by", "Place", (), "Place", Recorder(["p1", "p2"]))
+
+
+@pytest.mark.parametrize(
+    "namespace, written, listed",
+    [
+        # the call is the function
+        ("Place", "handle in enclosed_by(gramps_id='P0001')", "handle in ['p1', 'p2']"),
+        ("Place", "handle not in enclosed_by(gramps_id='P0001')", "handle not in ['p1', 'p2']"),
+        ("Event", "place in enclosed_by(gramps_id='P0001')", "place in ['p1', 'p2']"),
+        ("Place", "enclosed_by in enclosed_by(gramps_id='P0001')", "enclosed_by in ['p1', 'p2']"),
+        (
+            "Person",
+            "any(e.place in enclosed_by(gramps_id='P0001') for e in events)",
+            "any(e.place in ['p1', 'p2'] for e in events)",
+        ),
+        # the name alone is still the link
+        ("Place", "enclosed_by == 'p1'", None),
+        ("Place", "enclosed_by.title == 'Cook County'", None),
+        ("Place", "enclosed_by.enclosed_by.title == 'Illinois'", None),
+        ("Place", "enclosed_by is None", None),
+        ("Event", "place.enclosed_by.title == 'Cook County'", None),
+    ],
+)
+def test_a_function_named_like_a_link_leaves_the_link_alone(namespace, written, listed):
+    called = _where(namespace, written, [_enclosed_by()])
+    assert repr(called) == repr(_where(namespace, listed or written, ()))
+
+
+@pytest.mark.parametrize(
+    "namespace, written",
+    [
+        ("Place", "handle in enclosed_by"),
+        ("Place", "handle not in enclosed_by"),
+        ("Place", "'abc' in enclosed_by"),
+        ("Place", "gramps_id == 'P1' or handle in enclosed_by"),
+        ("Person", "any(e.handle in enclosed_by for e in events)"),
+    ],
+)
+def test_in_a_function_named_like_a_link_needs_its_parentheses(namespace, written):
+    with pytest.raises(QueryLangError, match=r"after `in`, enclosed_by needs its parentheses: "
+                       r"enclosed_by\(gramps_id='P0001'\) is the function"):
+        _where(namespace, written, [_enclosed_by()])
+
+
+def test_without_the_function_in_the_link_is_unchanged():
+    """No `enclosed_by` function: `handle in enclosed_by` is what it always
+    was, a test of the link's text."""
+    assert repr(_where("Place", "handle in enclosed_by", ())) == "Contains('enclosed_by', FlatColumnRef(name='handle'))"
 
 
 @pytest.mark.parametrize(

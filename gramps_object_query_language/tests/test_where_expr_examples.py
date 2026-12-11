@@ -1568,3 +1568,20 @@ def test_ancestors_readme_example(db):
     spec, where = compile_expr("Family", "father in ancestors(gramps_id='I0003')", functions=functions)
     sql, params = compile_query(spec, Query(select=["handle"], where=where), dialect=Dialect.SQLITE)
     assert db.execute(sql, params).fetchall() == [("fam1",)]
+
+
+def test_enclosed_by_readme_example(db):
+    # README-query-language.md's cookbook example. The fixture's places have
+    # no hierarchy, so the function stands in for one: P0042 (Cook County)
+    # encloses Chicago, where dad1, mom1 and kid1 were born.
+    from gramps_object_query_language.functions import QueryFunction
+
+    def enclosed_by(gramps_id=None, handle=None):
+        return ["chicago"] if gramps_id == "P0042" else []
+
+    functions = [QueryFunction("enclosed_by", "Place", (), "Place", enclosed_by)]
+    spec, where = compile_expr("Person", "birth.place in enclosed_by(gramps_id='P0042')", functions=functions)
+    sql, params = compile_query(spec, Query(select=["handle"], where=where), dialect=Dialect.SQLITE)
+    assert db.execute(sql, params).fetchall() == [("dad1",), ("kid1",), ("mom1",)]
+    with pytest.raises(QueryLangError, match="needs its parentheses"):
+        compile_expr("Place", "handle in enclosed_by", functions=functions)
