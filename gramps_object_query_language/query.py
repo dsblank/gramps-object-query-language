@@ -40,7 +40,7 @@ import difflib
 import enum
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import gramps.gen.lib as gramps_lib
@@ -411,6 +411,33 @@ def json_handle_kind(spec: ObjectTypeSpec, segments: Sequence[Union[str, int]]) 
     if last == "handle" and owner is not None and len(segments) == 1 and spec.element_base_column is None:
         return owner
     return HANDLE_FIELDS.get((owner, last)) if owner else None
+
+
+def stored_handle_ref(ref: "ColumnRef") -> "ColumnRef":
+    """A link's handle as this record stores it, instead of as the linked
+    record has it: `father` (`father.handle`) becomes the `father_handle`
+    column, `birth` its `event_ref_list[...].ref`, `parent_families[0].father`
+    the first parent family's `father_handle`. Any other `ref` is returned
+    as is.
+
+    The two differ only when the stored handle names a record that doesn't
+    exist (or, through a proxy, can't be seen): the linked record's handle
+    is then missing, the stored one isn't. So this is only for comparing
+    with handles of records that do exist, and only where a missing value
+    and a non-matching one give the same answer -- an `in` not under a
+    `not`. It saves one lookup in the linked table per row.
+    """
+    if not isinstance(ref, RelatedObject):
+        return ref
+    if not isinstance(ref.handle_ref, (str, FlatColumnRef, JsonPath)):
+        # a pick by condition ([f for f in ... if ...][0]) finds the row
+        # itself; there is no stored handle to read instead
+        return ref
+    field = ref.field.name if isinstance(ref.field, FlatColumnRef) else ref.field
+    if field == "handle":
+        return ref.handle_ref
+    inner = stored_handle_ref(ref.field)
+    return ref if inner is ref.field else replace(ref, field=inner)
 
 
 def walk_schema(spec: ObjectTypeSpec, segments: Sequence[Union[str, int]]) -> dict:
@@ -944,6 +971,9 @@ class CollectionCount:
     #: `collection`, outermost first -- each one's entries are the rows the
     #: next one is read from. Empty for an ordinary one-`for` count.
     via: Tuple[Tuple["Collection", Optional[Any]], ...] = ()
+    #: As `Exists.stored_handles`: `len([c for c in children if c in
+    #: ancestors(...)])` counts the stored list's entries alone.
+    stored_handles: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -3313,6 +3343,42 @@ def _count_expression(
     return f"COUNT({keyword}NULLIF({sql}, ''))", params
 
 
+def _counts_stored_handles(collection: Any, condition: Any) -> bool:
+    """Whether a loop's `condition` is only an `in` on the entry itself,
+    over a list stored on the row -- what `_stored_handle_body` can read
+    without the target table."""
+    return (
+        isinstance(collection, Collection)
+        and collection.backlink_class is None
+        and not collection.via_chain
+        and not collection.self_link_field
+        and not collection.referrers
+        and isinstance(condition, In)
+        and condition.column == "handle"
+        and bool(condition.values)
+    )
+
+
+def _stored_handle_body(
+    collection: "Collection", condition: "In", outer_spec: ObjectTypeSpec, dialect: Dialect
+) -> Tuple[str, list]:
+    """`<list> WHERE <entry's stored handle> IN (...)`: the subquery body of
+    a loop testing only whether each entry is one of some records that exist
+    (`any(c in ancestors(...) for c in children)`), read from the stored
+    list alone, with no join to the target table. The answer is the same as
+    the join's: an entry naming a missing record can't match such a list
+    either way -- see `stored_handle_ref`."""
+    outer_table = _sql_table(outer_spec)
+    if dialect == Dialect.SQLITE:
+        source, handle_expr, params = _collection_source_sqlite(collection, outer_table)
+    elif dialect == Dialect.POSTGRESQL:
+        source, handle_expr, params = _collection_source_postgresql(collection, outer_table)
+    else:
+        raise QueryError(f"unsupported dialect: {dialect!r}")
+    placeholders = ", ".join(["?"] * len(condition.values))
+    return f"{source} WHERE {handle_expr} IN ({placeholders})", list(params) + list(condition.values)
+
+
 def _render_collection_count(
     count: "CollectionCount",
     outer_spec: ObjectTypeSpec,
@@ -3339,6 +3405,13 @@ def _render_collection_count(
         return _render_referring_count(count, outer_spec, dialect, treeid)
     if count.via:
         return _render_chained_count(count, outer_spec, dialect, treeid)
+    if (
+        count.stored_handles
+        and count.projection is None
+        and _counts_stored_handles(count.collection, count.condition)
+    ):
+        body, params = _stored_handle_body(count.collection, count.condition, outer_spec, dialect)
+        return f"(SELECT COUNT(*) FROM {body})", params
     row_spec = replace(
         count.collection.target,
         sql_alias=_collection_target_alias(count.collection, outer_spec),
@@ -3789,9 +3862,19 @@ class Exists:
     three-valued-logic special case at all.
     """
 
-    def __init__(self, collection: Union[Collection, Backlinks], condition: Optional[Any] = None):
+    def __init__(
+        self,
+        collection: Union[Collection, Backlinks],
+        condition: Optional[Any] = None,
+        stored_handles: bool = False,
+    ):
         self.collection = collection
         self.condition = condition
+        #: `condition` is an `In` on the entry's own `handle`, against
+        #: handles of records that exist (`any(c in ancestors(...) for c in
+        #: children)`): compared as the list stores them, without reading
+        #: the target table -- see `stored_handle_ref` for when that's safe.
+        self.stored_handles = stored_handles
 
     def compile(
         self,
@@ -3818,6 +3901,9 @@ class Exists:
                 parts.append(f"SELECT 1 FROM {body}")
                 params += body_params
             return f"EXISTS ({' UNION ALL '.join(parts)})", params
+        if self.stored_handles and _counts_stored_handles(self.collection, self.condition):
+            body, params = _stored_handle_body(self.collection, self.condition, spec, dialect)
+            return f"EXISTS (SELECT 1 FROM {body})", params
         body, params = _collection_subquery_body(
             self.collection, spec, self.condition, dialect, treeid, collation
         )

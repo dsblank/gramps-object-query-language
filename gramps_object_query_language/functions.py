@@ -40,7 +40,9 @@ Privacy is the caller's job, since GOQL can't look inside the function.
 A function must read through the same (proxy) database the query runs
 against, stop at records the user can't see rather than walk through
 them, answer an empty list for a starting record that is missing or
-hidden alike, and return handles only.
+hidden alike, and return handles only -- of records that exist, which
+GOQL relies on to compare a link as stored (`father_handle`) rather than
+look it up: see `query.stored_handle_ref`.
 """
 
 from __future__ import annotations
