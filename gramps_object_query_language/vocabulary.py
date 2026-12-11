@@ -39,9 +39,11 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List
 
 from .query import (
+    HANDLE_FIELDS,
+    HANDLE_LISTS,
     Collection,
     ObjectTypeSpec,
     _COLLECTIONS,
@@ -76,7 +78,7 @@ OPERATORS = ("==", "!=", "<", "<=", ">", ">=")
 
 #: Bumped whenever the shape of `vocabulary()`'s result changes, so a client
 #: holding a saved copy can tell it needs regenerating.
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 
 #: Fields whose integer value is one of a class's `ClassName.CONST`
 #: constants, keyed by `(owning class, field)` -- the owning class being the
@@ -111,7 +113,9 @@ def _field_tree(schema: Dict[str, Any]) -> Dict[str, Any]:
     `{"type": ...}` plus `"fields"` for an object, `"items"` for an
     array, and `"constants": {"class", "prefix"}` for an integer that holds
     one of a class's `ClassName.CONST` values (`type.value` ->
-    `EventType`, `date.modifier` -> `Date.MOD_*`). Follows only what `walk_schema` follows (`properties`, `items`,
+    `EventType`, `date.modifier` -> `Date.MOD_*`), and `"links_to":
+    "Person"` for a string holding a handle (`father_handle`, an entry's
+    `ref`, each of `citation_list`'s items). Follows only what `walk_schema` follows (`properties`, `items`,
     plus `_SCHEMA_GAPS`), so every path through the tree is one the
     resolver accepts. `_`-prefixed internals (`_class`) are left out, as
     they are from `walk_schema`'s "known fields" message.
@@ -123,6 +127,12 @@ def _field_tree(schema: Dict[str, Any]) -> Dict[str, Any]:
         if name.startswith("_"):
             continue
         fields[name] = _field_node(sub)
+        # A handle (`father_handle`, an entry's `ref`, `citation_list`'s
+        # items): the kind of record it links to.
+        if (owner, name) in HANDLE_FIELDS:
+            fields[name]["links_to"] = HANDLE_FIELDS[owner, name]
+        elif name in HANDLE_LISTS and "items" in fields[name]:
+            fields[name]["items"]["links_to"] = HANDLE_LISTS[name]
         constants = _value_constants(owner, name)
         if constants is not None:
             fields[name]["constants"] = constants
@@ -241,6 +251,41 @@ def vocabulary(namespace: str) -> Dict[str, Any]:
         "type_names": {name: type_names(cls) for name, cls in sorted(_TYPE_CLASSES.items())},
         "env": ENV_NAME,
     }
+
+
+_PARAM_TYPES = {str: "string", int: "integer", bool: "boolean"}
+
+
+def function_vocabulary(functions: Iterable[Any]) -> List[Dict[str, Any]]:
+    """Caller-supplied `QueryFunction`s (see functions.py) as JSON-ready
+    data, for `complete_from_vocabularies(..., functions=)`: one
+    `{"name", "start", "returns", "help", "params"}` each, `params` being
+    `[{"name", "type", "default", "min", "max"}, ...]` besides `gramps_id`/
+    `handle` -- `type` a JSON type name, `default` absent when required."""
+    from .query_lang import _REQUIRED
+
+    result = []
+    for function in functions:
+        params = []
+        for param in function.params:
+            entry: Dict[str, Any] = {"name": param.name, "type": _PARAM_TYPES[param.type]}
+            if param.default is not _REQUIRED:
+                entry["default"] = param.default
+            if param.min is not None:
+                entry["min"] = param.min
+            if param.max is not None:
+                entry["max"] = param.max
+            params.append(entry)
+        result.append(
+            {
+                "name": function.name,
+                "start": function.start,
+                "returns": function.returns,
+                "help": function.help,
+                "params": params,
+            }
+        )
+    return result
 
 
 def vocabularies() -> Dict[str, Dict[str, Any]]:

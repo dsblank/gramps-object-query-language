@@ -224,3 +224,88 @@ def test_type_names_mark_the_known_fields():
     assert family["type"]["type_names"] == "FamilyRelType"
     assert family["child_ref_list"]["items"]["fields"]["frel"]["type_names"] == "ChildRefType"
     assert "type_names" not in family["type"]["fields"]["value"]
+
+
+def _schema_classes():
+    """Every `(class, field names)` reachable in the ten record schemas."""
+    from gramps_object_query_language.query import schema_class, _schema_properties
+
+    found = {}
+
+    def walk(schema):
+        properties = _schema_properties(schema)
+        owner = schema_class(schema)
+        if owner:
+            found.setdefault(owner, set()).update(name for name in properties if not name.startswith("_"))
+        for sub in properties.values():
+            if sub.get("properties"):
+                walk(sub)
+            items = sub.get("items")
+            if isinstance(items, dict) and items.get("properties"):
+                walk(items)
+
+    for name in namespaces():
+        walk(resolve_namespace(name).cls.get_schema())
+    return found
+
+
+def test_handle_fields_exist_and_match_collections():
+    """`HANDLE_FIELDS`/`HANDLE_LISTS` name real fields, and agree with the
+    collections built on the same lists (`children` over `child_ref_list`'s
+    `ref` is people)."""
+    from gramps_object_query_language.query import (
+        _COLLECTIONS,
+        HANDLE_FIELDS,
+        HANDLE_LISTS,
+        JsonPath,
+        json_handle_kind,
+    )
+
+    classes = _schema_classes()
+    for (owner, field), kind in HANDLE_FIELDS.items():
+        assert field in classes.get(owner, ()), (owner, field)
+        assert kind in namespaces()
+    all_fields = set().union(*classes.values())
+    for name, kind in HANDLE_LISTS.items():
+        assert name in all_fields, name
+        assert kind in namespaces()
+    for namespace in namespaces():
+        spec = resolve_namespace(namespace)
+        for collection in _COLLECTIONS.get(spec.table, {}).values():
+            path = getattr(collection, "list_path", None)
+            if not isinstance(path, JsonPath) or len(path.segments) != 1 or collection.self_link_field:
+                continue
+            (name,) = path.segments
+            # `siblings` reads parent_family_list too, but walks on to people.
+            if collection.ref_field is None and name in HANDLE_LISTS and collection.name != "siblings":
+                assert HANDLE_LISTS[name] == collection.target.cls.__name__, collection.name
+            if collection.ref_field == "ref":
+                assert json_handle_kind(spec, (name, 0, "ref")) == collection.target.cls.__name__, collection.name
+
+
+def test_links_to_marks_handles():
+    family = vocabulary("Family")["fields"]
+    assert family["father_handle"]["links_to"] == "Person"
+    assert family["child_ref_list"]["items"]["fields"]["ref"]["links_to"] == "Person"
+    assert family["citation_list"]["items"]["links_to"] == "Citation"
+    assert family["lds_ord_list"]["items"]["fields"]["place"]["links_to"] == "Place"
+    assert "links_to" not in family["gramps_id"]
+    assert vocabulary("Event")["fields"]["place"]["links_to"] == "Place"
+
+
+def test_function_vocabulary():
+    from gramps_object_query_language.functions import REQUIRED, Param, QueryFunction
+    from gramps_object_query_language.vocabulary import function_vocabulary
+
+    near = QueryFunction(
+        "near", "Place", (Param("miles", int, REQUIRED, min=0), Param("label", str, "")), "Place", lambda **a: [], "Close"
+    )
+    assert function_vocabulary([near]) == [
+        {
+            "name": "near",
+            "start": "Place",
+            "returns": "Place",
+            "help": "Close",
+            "params": [{"name": "miles", "type": "integer", "min": 0}, {"name": "label", "type": "string", "default": ""}],
+        }
+    ]

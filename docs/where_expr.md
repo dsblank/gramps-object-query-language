@@ -1154,12 +1154,94 @@ when it runs rather than when it was written:
   ```
 
   A large tree can make that list long; computing it next to the database
-  is cheaper than in a client.
+  is cheaper than in a client. When the person to start from should be
+  written in the expression rather than fixed by the app, supply a
+  function instead -- see the next section.
 
 Values like a home person, the selection or the last visit differ per
 user, so one saved expression can find different records for different
 people. Apps that want to share saved expressions should agree on names
 for the values they have in common.
+
+## Functions the caller supplies: `ancestors(gramps_id='I0001')`
+
+Some sets GOQL can't compute -- a person's ancestors or descendants, the
+places inside a county -- can be offered by the app as functions, which an
+expression calls by name:
+
+```python
+Person "handle in ancestors(gramps_id='I0001')"
+Person "handle in descendants(handle=Env.HOME_PERSON, generations=4)"
+Family "father in ancestors(gramps_id='I0001') and len(children) == 0"
+Event  "place in within(gramps_id='P0042')"
+Person "any(e.place in within(gramps_id='P0042') for e in events)"
+```
+
+GOQL itself has no such functions and knows nothing about what one
+computes; with none supplied, `ancestors(...)` is an unknown function. The
+app declares each as a `QueryFunction` and passes them as `functions=`,
+beside `env=`, to `parse_expr`, `compile_expr`, `parse_select`,
+`parse_order_by` (and their `_for_spec`/`_entry` forms) and `complete`:
+
+```python
+from gramps_object_query_language.functions import Param, QueryFunction
+
+ancestors = QueryFunction(
+    name="ancestors",
+    start="Person",                       # what gramps_id=/handle= name
+    params=(Param("generations", int, 15, min=1, max=15),),
+    returns="Person",                     # the kind of record it returns
+    call=lambda gramps_id=None, handle=None, generations=15: [...],  # handles
+    help="People above, by generations",
+)
+compile_expr("Person", "handle in ancestors(gramps_id='I0001')", functions=[ancestors])
+```
+
+How a call is written:
+
+- **The starting record is named**, by `gramps_id=` or `handle=` -- one of
+  them, never both. So every other argument is named too (Python puts
+  named arguments last): `ancestors(gramps_id='I0001', generations=4)`.
+- **Arguments are values**, written out or passed in as `Env`
+  (`handle=Env.HOME_PERSON`), checked against the declaration: type, and
+  bounds for a whole number. A misspelled name gets a "did you mean". An
+  argument can't come from each record (`ancestors(handle=c.handle)`):
+  the call runs once, before the query does.
+- **The answer is a list of handles, used with `in`** (or `not in`),
+  exactly as if it had been written out -- so it works wherever `in
+  [...]` does: on the record's own `handle`, on a link (`father`,
+  `father_handle`, `father.handle`, `parent_families[0].father`), inside a
+  loop (`any(c in ... for c in children)`, `r.ref`, `r.referrer`), in
+  `len([...])`, `select` and `order_by`, on SQLite, PostgreSQL and the
+  Python evaluator alike. An empty answer matches nothing.
+- **The left side must link to the kind of record returned**:
+  `handle in within(...)` on a Person, or `gramps_id in ancestors(...)`,
+  is an error rather than a test that quietly matches nothing.
+- A call anywhere else -- on its own, after `==`, in `len(...)`, as a
+  loop's list -- is an error that says to use it with `in`.
+
+Each distinct call (the same function and arguments) runs once per parse.
+A function can raise `QueryFunctionError` ("reached more than 10,000
+people; give fewer generations"); its message reaches the person who
+wrote the query unchanged, as a `QueryLangError`.
+
+A function's name can't be one GOQL already uses: a GOQL function, `Env`,
+or any field, link or list name on any record (so not `enclosed_by`,
+which is a Place field). Declaring one is a `ValueError`.
+
+**Privacy is the function's job**, since GOQL can't see inside it. It
+should read through the same (proxy) database the query runs against,
+stop at records the user can't see rather than walk through them, answer
+the same empty list for a starting record that's missing and one that's
+hidden, and return handles only.
+
+Completion offers a function after `path in` when it returns the kind of
+record `path` links to, then its arguments inside the parentheses:
+`gramps_id=` and `handle=` first, then the rest not yet given, then what
+fits after each `=`. `vocabulary.function_vocabulary(functions)` gives the
+same declarations as JSON, for `complete_from_vocabularies(...,
+functions=)`; a handle field's node in `vocabulary()` carries
+`"links_to"`, the kind of record it links to.
 
 ## Dates
 

@@ -811,6 +811,21 @@ link to one record -- `birth`, `parent_families[0]`, a loop's `c` in
 records linked to a particular person: `father == Env.HOME_PERSON or
 mother == Env.HOME_PERSON`.
 
+### Goal: Find which of someone's ancestors died in Chicago
+
+In the Person view:
+
+> "handle in ancestors(gramps_id='I0003') and death.place.title == 'Chicago, Cook, Illinois, USA'"
+
+GOQL has no way to climb a family tree generation by generation, so
+`ancestors(...)` isn't part of GOQL itself: the app you write the query in
+supplies it, if it does, along with any others such as `descendants(...)`.
+Name the person to start from by their Gramps ID, as here, or with
+`handle=`; other choices are named too, such as `generations=4`. The
+result is a list of people, used with `in` like a list you wrote out, so it
+works anywhere a list does: `father in ancestors(gramps_id='I0003')` finds
+the families those people fathered.
+
 ## Things GOQL can't do (yet)
 
 - Anything beyond the patterns shown above -- this is a small, fixed set of

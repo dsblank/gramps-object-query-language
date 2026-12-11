@@ -76,7 +76,7 @@ from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .query_lang import resolve_namespace
-from .vocabulary import vocabularies
+from .vocabulary import function_vocabulary, vocabularies
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 # One `[...]` after a name: a number (`[0]`), or a quoted type name
@@ -869,20 +869,114 @@ def _list_holders(vocabs: Dict[str, Any], context: _Context) -> List[str]:
     return [name for name, node in fields.items() if _holds_lists(node)]
 
 
+_IN_LEFT_RE = re.compile(rf"(?<![A-Za-z0-9_.\])])({_CHAIN})\s+(?:not\s+)?in\s*$")
+
+
+def _linked_records(
+    vocabs: Dict[str, Any], namespace: str, text: str, bindings: Dict[str, Optional[_Context]]
+) -> frozenset:
+    """The kinds of record whose handle the path before a final `in` holds
+    (`father in` -> `Person`, `birth.place in` -> `Place`, `handle in` ->
+    the record's own kind, `r.referrer in` -> each kind that can refer,
+    `citation_list[0] in` -> `Citation`), else empty: which caller
+    functions fit there -- the same ones `query_lang._check_function_target`
+    accepts."""
+    match = _IN_LEFT_RE.search(text)
+    if match is None:
+        return frozenset()
+    segments = _segments(match.group(1))
+    name, indexes = segments[-1]
+    if name == "handle" and not indexes:
+        context = (
+            _walk(vocabs, namespace, segments[:-1], bindings) if len(segments) > 1 else ("namespace", namespace)
+        )
+    else:
+        context = _walk(vocabs, namespace, segments, bindings)
+    if context is None:
+        return frozenset()
+    if context[0] == "namespace":
+        return frozenset({context[1]})
+    if context[0] == "referrers":
+        return frozenset(context[1])
+    if context[0] == "field" and context[1].get("links_to"):
+        return frozenset({context[1]["links_to"]})
+    return frozenset()
+
+
+def _caller_arguments(
+    callers: Dict[str, Dict[str, Any]], before: str, cursor: int, env_names: List[Tuple[str, str, Any]]
+) -> Optional[List[Dict[str, Any]]]:
+    """Inside a caller function's parentheses (`ancestors(`): its argument
+    names, starting record first (`gramps_id=`, `handle=`), then the rest
+    not yet given; after `name=`, what fits that argument. `None` when the
+    cursor isn't directly inside such a call."""
+    word = re.search(r"[A-Za-z_][A-Za-z0-9_]*$", before)
+    prefix = word.group() if word else ""
+    start = cursor - len(prefix)
+    tokens = _tokens(before[:start])
+    stack: List[List[Any]] = []
+    for index, (kind, text) in enumerate(tokens):
+        if kind != "other":
+            continue
+        previous = tokens[index - 1] if index else None
+        if text in "([":
+            name = previous[1] if text == "(" and previous and previous[0] == "name" else None
+            stack.append([name, []])
+        elif text in ")]" and stack:
+            stack.pop()
+        elif text == "=" and stack and previous and previous[0] == "name":
+            stack[-1][1].append(previous[1])
+    if not stack or stack[-1][0] not in callers or not tokens:
+        return None
+    function, given = callers[stack[-1][0]], stack[-1][1]
+    params = {param["name"]: param for param in function["params"]}
+    last = tokens[-1]
+    candidates: List[Tuple[str, str, Any]] = []
+    if last == ("other", "(") or last == ("other", ","):
+        if not any(name in given for name in ("gramps_id", "handle")):
+            candidates = [("gramps_id=", "argument", "string"), ("handle=", "argument", "string")]
+        else:
+            candidates = [
+                (f"{name}=", "argument", param["type"]) for name, param in params.items() if name not in given
+            ]
+    elif last == ("other", "=") and len(tokens) > 1 and tokens[-2][0] == "name":
+        argument = tokens[-2][1]
+        if argument == "gramps_id":
+            candidates = [('"', "punctuation", "text")]
+        elif argument == "handle":
+            candidates = [('"', "punctuation", "text")] + env_names
+        elif argument in params:
+            kind = params[argument]["type"]
+            if kind == "boolean":
+                candidates = [("True", "keyword", None), ("False", "keyword", None)]
+            elif kind == "string":
+                candidates = [('"', "punctuation", "text")]
+            candidates += env_names
+    return [
+        {"name": name, "kind": kind, "detail": detail, "start": start}
+        for name, kind, detail in sorted(candidates, key=lambda c: (c[0].lower(), c[0]))
+        if name.startswith(prefix)
+    ]
+
+
 def complete_from_vocabularies(
     vocabs: Dict[str, Any],
     namespace: str,
     source: str,
     cursor: int,
     env: Iterable[str] = (),
+    functions: Iterable[Dict[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
-    """`complete()`, over already-loaded `vocabularies()` data.
+    """`complete()`, over already-loaded `vocabularies()` data, and
+    caller-supplied functions described by `vocabulary.function_vocabulary`.
 
     `namespace` is in class-name form (`"Person"`). Returns a list of
     `{"name", "kind", "detail", "start"}` dicts, sorted by name: replacing
     `source[start:cursor]` with `name` applies one. `kind` is one of
     `column`, `field`, `relationship`, `collection`, `keyword`,
     `function`, `operator`, `constant_class`, `constant`, `env`,
+    `argument` (a caller function's named argument, `generations=`, detail
+    its type),
     `variable`, `punctuation` (`"` to start a string, `[` to start a
     list), `index` (`0` inside a list field's `[`), `type_name` (a Gramps
     type's name inside the string it's compared with, `type == "Cen` ->
@@ -907,6 +1001,11 @@ def complete_from_vocabularies(
     env = list(env)
     # `Env` is offered only where the caller will supply values for it.
     env_names = [(vocab["env"], "env", None)] if env else []
+    callers = {function["name"]: function for function in functions}
+    if callers:
+        arguments = _caller_arguments(callers, before, cursor, env_names)
+        if arguments is not None:
+            return arguments
     partial = _PARTIAL_OPERATOR_RE.search(before)
     if partial:
         # A half-typed comparison (`gender <`): the operators it can become.
@@ -1004,6 +1103,12 @@ def complete_from_vocabularies(
             candidates = [("in", "keyword", None)]
         elif expected == "in_list":
             candidates = [("[", "punctuation", "list")] + env_names
+            linked = _linked_records(vocabs, namespace, before[:start], bindings)
+            candidates += [
+                (function["name"], "function", function.get("help") or None)
+                for function in callers.values()
+                if function["returns"] in linked
+            ]
         elif expected == "path":
             candidates = paths
         elif expected == "number":
@@ -1198,16 +1303,17 @@ def _cached_vocabularies() -> Dict[str, Any]:
 
 
 def complete(
-    namespace: str, source: str, cursor: int, env: Iterable[str] = ()
+    namespace: str, source: str, cursor: int, env: Iterable[str] = (), functions: Iterable[Any] = ()
 ) -> List[Dict[str, Any]]:
     """What could go at character offset `cursor` in the `where_expr`
     `source`, written against `namespace` (`"person"` or `"Person"`, ...).
 
-    `env` lists the `Env.NAME` names the caller will supply, if any. See
+    `env` lists the `Env.NAME` names the caller will supply, if any, and
+    `functions` the `QueryFunction`s (see functions.py). See
     `complete_from_vocabularies` for the result's shape. Raises
     `QueryLangError` for an unknown namespace.
     """
     spec = resolve_namespace(namespace)
     return complete_from_vocabularies(
-        _cached_vocabularies(), spec.cls.__name__, source, cursor, env
+        _cached_vocabularies(), spec.cls.__name__, source, cursor, env, function_vocabulary(functions)
     )
