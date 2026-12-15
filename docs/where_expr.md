@@ -1193,6 +1193,7 @@ ancestors = QueryFunction(
     returns="Person",                     # the kind of record it returns
     call=lambda gramps_id=None, handle=None, generations=15: [...],  # handles
     help="People above, by generations",
+    max_start=1,                          # how many starting records one call may name
 )
 compile_expr("Person", "handle in ancestors(gramps_id='I0001')", functions=[ancestors])
 ```
@@ -1202,6 +1203,18 @@ How a call is written:
 - **The starting record is named**, by `gramps_id=` or `handle=` -- one of
   them, never both. So every other argument is named too (Python puts
   named arguments last): `ancestors(gramps_id='I0001', generations=4)`.
+- **Several starting records**, where the function is declared with
+  `max_start` above 1 (the default is 1): `gramps_id=` or `handle=` may
+  also be a list, written out (`ancestors(gramps_id=['I0001', 'I0002'])`)
+  or an `Env` list (`handle=Env.PEOPLE`). The function gets a tuple of
+  the distinct values, sorted, so the same records in another order (or
+  named twice) are one call, and it can walk from all of them at once
+  instead of once per call. Such a function always gets a tuple, even
+  for one value. A list longer than `max_start` is an error ("starts
+  from at most 100 people at once"), which bounds what one call can ask
+  of the database. An empty `Env` list answers nothing without calling
+  the function; a written `[]` is an error. A function declared without
+  `max_start` refuses a list, as before.
 - **Arguments are values**, written out or passed in as `Env`
   (`handle=Env.HOME_PERSON`), checked against the declaration: type, and
   bounds for a whole number. A misspelled name gets a "did you mean". An

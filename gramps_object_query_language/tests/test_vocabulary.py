@@ -307,5 +307,6 @@ def test_function_vocabulary():
             "returns": "Place",
             "help": "Close",
             "params": [{"name": "miles", "type": "integer", "min": 0}, {"name": "label", "type": "string", "default": ""}],
+            "max_start": 1,
         }
     ]
