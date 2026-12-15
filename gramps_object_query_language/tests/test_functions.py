@@ -155,6 +155,103 @@ def test_the_same_call_runs_once_per_parse():
     assert len(call.calls) == 2
 
 
+# --- several starting records: max_start ----------------------------------
+
+
+def _several(call=None, max_start=3):
+    return QueryFunction(
+        "ancestors",
+        "Person",
+        (Param("generations", int, None, min=1),),
+        "Person",
+        call or Recorder(),
+        "People above",
+        max_start=max_start,
+    )
+
+
+def test_a_list_reaches_the_call_as_one_sorted_tuple_without_repeats():
+    call = Recorder()
+    _where("Person", "handle in ancestors(gramps_id=['I0002', 'I0001', 'I0002'])", [_several(call)])
+    assert call.calls == [{"gramps_id": ("I0001", "I0002"), "generations": None}]
+
+
+def test_one_value_reaches_such_a_function_as_a_tuple_of_one():
+    call = Recorder()
+    _where("Person", "handle in ancestors(gramps_id='I0001')", [_several(call)])
+    assert call.calls == [{"gramps_id": ("I0001",), "generations": None}]
+
+
+def test_the_same_people_in_another_order_are_one_call():
+    call = Recorder()
+    _where(
+        "Person",
+        "handle in ancestors(gramps_id=['I0001', 'I0002']) or handle in ancestors(gramps_id=['I0002', 'I0001'])",
+        [_several(call)],
+    )
+    assert len(call.calls) == 1
+
+
+def test_a_list_from_env():
+    call = Recorder()
+    _where("Person", "handle in ancestors(handle=Env.PEOPLE)", [_several(call)], {"PEOPLE": ["b", "a"]})
+    assert call.calls == [{"handle": ("a", "b"), "generations": None}]
+
+
+def test_an_empty_env_list_matches_nothing_without_calling():
+    call = Recorder()
+    where = _where("Person", "handle in ancestors(handle=Env.PEOPLE)", [_several(call)], {"PEOPLE": []})
+    assert call.calls == []
+    assert repr(where) == repr(In("handle", []))
+
+
+def test_the_list_is_the_same_as_or_of_its_answers_written_out():
+    called = _where("Person", "handle in ancestors(gramps_id=['I0001', 'I0002'])", [_several()])
+    assert repr(called) == repr(_where("Person", "handle in ['h1', 'h2']", ()))
+
+
+@pytest.mark.parametrize(
+    "expr, message",
+    [
+        ("handle in ancestors(gramps_id=[])", r"gramps_id=\[\] names no person; e.g. gramps_id=\['I0001', 'I0002'\]"),
+        ("handle in ancestors(gramps_id=['I0001', 4])", r"is text or a list of text, e.g. gramps_id=\['I0001', 'I0002'\]"),
+        ("handle in ancestors(gramps_id=['I0001', gramps_id])", r"is text or a list of text"),
+        (
+            "handle in ancestors(gramps_id=['I0001', 'I0002', 'I0003', 'I0004'])",
+            r"ancestors\(\) starts from at most 3 people at once; gramps_id names 4",
+        ),
+        ("handle in ancestors(gramps_id=4)", r"is text, e.g. gramps_id='I0001', or a list, e.g. gramps_id=\['I0001', 'I0002'\]"),
+    ],
+)
+def test_list_errors_say_what_to_write(expr, message):
+    with pytest.raises(QueryLangError, match=message):
+        _where("Person", expr, [_several()])
+
+
+def test_repeats_dont_count_toward_max_start():
+    call = Recorder()
+    _where("Person", "handle in ancestors(gramps_id=['I0001', 'I0002', 'I0003', 'I0001'])", [_several(call)])
+    assert call.calls[0]["gramps_id"] == ("I0001", "I0002", "I0003")
+
+
+@pytest.mark.parametrize(
+    "expr, env",
+    [
+        ("handle in ancestors(gramps_id=['I0001', 'I0002'])", None),
+        ("handle in ancestors(handle=Env.PEOPLE)", {"PEOPLE": ["a", "b"]}),
+    ],
+)
+def test_a_function_of_one_start_still_refuses_a_list(expr, env):
+    with pytest.raises(QueryLangError, match="is one value, not a list"):
+        _where("Person", expr, [_ancestors()], env)
+
+
+@pytest.mark.parametrize("max_start", [0, -1, True, 2.5, "3"])
+def test_max_start_must_be_a_whole_number_at_least_one(max_start):
+    with pytest.raises(ValueError, match="max_start must be a whole number, at least 1"):
+        _several(max_start=max_start)
+
+
 def test_an_empty_answer_matches_nothing():
     assert repr(_where("Person", "handle in ancestors(gramps_id='I0001')", [_ancestors(Recorder([]))])) == repr(
         In("handle", [])

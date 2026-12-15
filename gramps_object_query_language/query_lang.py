@@ -2211,6 +2211,9 @@ def check_function_declaration(function: Any) -> None:
     params = [param.name for param in function.params]
     if len(set(params)) != len(params):
         raise ValueError(f"QueryFunction {name!r}: a parameter is declared twice: {params}")
+    max_start = getattr(function, "max_start", 1)
+    if not isinstance(max_start, int) or isinstance(max_start, bool) or max_start < 1:
+        raise ValueError(f"QueryFunction {name!r}: max_start must be a whole number, at least 1, not {max_start!r}")
 
 
 def _function_map(functions: Iterable[Any]) -> Dict[str, Any]:
@@ -2260,11 +2263,7 @@ def _call_arguments(function: Any, node: ast.Call) -> Dict[str, Any]:
         if kw.arg is None:
             raise QueryLangError(f"{fname}() takes its arguments by name, e.g. {start_example}")
         if kw.arg in _START_NAMES:
-            example = f"gramps_id='{example_id}'" if kw.arg == "gramps_id" else "handle=Env.HOME_PERSON"
-            value = _argument_value(function, kw.arg, kw.value, example)
-            if not isinstance(value, str):
-                raise QueryLangError(f"{fname}()'s {kw.arg} is text, e.g. {example}")
-            arguments[kw.arg] = value
+            arguments[kw.arg] = _start_value(function, kw.arg, kw.value, example_id)
             continue
         param = params.get(kw.arg)
         if param is None:
@@ -2291,6 +2290,46 @@ def _call_arguments(function: Any, node: ast.Call) -> Dict[str, Any]:
                 raise QueryLangError(f"{fname}() needs {param.name}=... (takes: {takes})")
             arguments[param.name] = param.default
     return arguments
+
+
+def _start_value(function: Any, name: str, node: ast.AST, example_id: str) -> Any:
+    """What `gramps_id=`/`handle=` name: one string, or -- for a function
+    declared with `max_start` above 1 -- a tuple of the distinct strings,
+    sorted, so the same people written in another order (or twice) are the
+    same call. Such a function always gets a tuple, even for one record; an
+    empty `Env` list gives an empty tuple (the call then answers nothing
+    without running)."""
+    fname = function.name
+    max_start = getattr(function, "max_start", 1)
+    many = max_start > 1
+    if name == "gramps_id":
+        example = f"gramps_id='{example_id}'"
+        list_example = f"gramps_id=['{example_id}', '{example_id[0]}{int(example_id[1:]) + 1:04d}']"
+    else:
+        example = "handle=Env.HOME_PERSON"
+        list_example = "handle=Env.PEOPLE"
+    if isinstance(node, ast.List):
+        if not many:
+            raise QueryLangError(f"{fname}()'s {name} is one value, not a list: {_show(node)}")
+        if not node.elts and not isinstance(node, _EnvList):
+            raise QueryLangError(f"{fname}()'s {name}=[] names no {function.start.lower()}; e.g. {list_example}")
+        values = []
+        for elt in node.elts:
+            if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+                raise QueryLangError(f"{fname}()'s {name} is text or a list of text, e.g. {list_example}")
+            values.append(elt.value)
+        distinct = tuple(sorted(set(values)))
+        if len(distinct) > max_start:
+            raise QueryLangError(
+                f"{fname}() starts from at most {max_start:,} {_plural(function.start)} at once; "
+                f"{name} names {len(distinct):,}"
+            )
+        return distinct
+    value = _argument_value(function, name, node, example)
+    if not isinstance(value, str):
+        also = f", or a list, e.g. {list_example}" if many else ""
+        raise QueryLangError(f"{fname}()'s {name} is text, e.g. {example}{also}")
+    return (value,) if many else value
 
 
 def _abbreviates(short: str, name: str) -> bool:
@@ -2350,6 +2389,10 @@ class _FunctionSubstituter(ast.NodeTransformer):
             return node
         arguments = _call_arguments(function, node)
         key = (name, *sorted(arguments.items()))
+        if key not in self.results:
+            if any(arguments.get(start) == () for start in _START_NAMES):
+                # an empty Env list: no one to start from, so nothing to run
+                self.results[key] = []
         if key not in self.results:
             handles = list(function.call(**arguments))
             for handle in handles:

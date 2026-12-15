@@ -259,7 +259,8 @@ _PARAM_TYPES = {str: "string", int: "integer", bool: "boolean"}
 def function_vocabulary(functions: Iterable[Any]) -> List[Dict[str, Any]]:
     """Caller-supplied `QueryFunction`s (see functions.py) as JSON-ready
     data, for `complete_from_vocabularies(..., functions=)`: one
-    `{"name", "start", "returns", "help", "params"}` each, `params` being
+    `{"name", "start", "returns", "help", "params", "max_start"}` each,
+    `max_start` how many starting records one call may name, `params` being
     `[{"name", "type", "default", "min", "max"}, ...]` besides `gramps_id`/
     `handle` -- `type` a JSON type name, `default` absent when required."""
     from .query_lang import _REQUIRED
@@ -283,6 +284,7 @@ def function_vocabulary(functions: Iterable[Any]) -> List[Dict[str, Any]]:
                 "returns": function.returns,
                 "help": function.help,
                 "params": params,
+                "max_start": function.max_start,
             }
         )
     return result

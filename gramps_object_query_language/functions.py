@@ -84,7 +84,8 @@ class Param:
 class QueryFunction:
     """A function a query can call, as `name(gramps_id=..., ...)`.
 
-    `call` gets exactly one of `gramps_id=` or `handle=` (a string), plus
+    `call` gets exactly one of `gramps_id=` or `handle=` (a string, or a
+    tuple of them when `max_start` is above 1), plus
     every `Param` by name with its default filled in, and returns the
     handles of the `returns` records it found. Looking the starting record
     up is its job, through the database the query runs against.
@@ -101,6 +102,15 @@ class QueryFunction:
     call: Callable[..., Iterable[str]] = field(compare=False)
     #: One line, shown by completion.
     help: str = ""
+    #: How many starting records one call may name. With 1 (the default)
+    #: `gramps_id=`/`handle=` is one string, and `call` gets a string. Above
+    #: 1 they may also be a list (`gramps_id=['I0001', 'I0002']`,
+    #: `handle=Env.PEOPLE`), and `call` always gets a tuple of the distinct
+    #: values, sorted -- one value is a tuple of one -- so the function can
+    #: walk from all of them at once instead of once per call. A list
+    #: longer than this is the query writer's error, which bounds what one
+    #: call can ask of the database.
+    max_start: int = 1
 
     def __post_init__(self) -> None:
         check_function_declaration(self)

@@ -941,10 +941,11 @@ def _caller_arguments(
             ]
     elif last == ("other", "=") and len(tokens) > 1 and tokens[-2][0] == "name":
         argument = tokens[-2][1]
+        several = [("[", "punctuation", "list")] if function.get("max_start", 1) > 1 else []
         if argument == "gramps_id":
-            candidates = [('"', "punctuation", "text")]
+            candidates = [('"', "punctuation", "text")] + several
         elif argument == "handle":
-            candidates = [('"', "punctuation", "text")] + env_names
+            candidates = [('"', "punctuation", "text")] + several + env_names
         elif argument in params:
             kind = params[argument]["type"]
             if kind == "boolean":

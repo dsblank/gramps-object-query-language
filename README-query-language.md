@@ -826,6 +826,12 @@ result is a list of people, used with `in` like a list you wrote out, so it
 works anywhere a list does: `father in ancestors(gramps_id='I0003')` finds
 the families those people fathered.
 
+Where the app allows it, a function can start from several people at
+once: `handle in ancestors(gramps_id=['I0003', 'I0017'])` is everyone who
+is an ancestor of either of them. That is the same as joining one call
+for each with `or`, but it walks their shared ancestors only once. The app
+says how many people one call can start from.
+
 ### Goal: Find everyone born anywhere in a county
 
 In the Person view:
