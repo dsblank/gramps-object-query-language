@@ -846,6 +846,25 @@ parentheses it's the function, and without them (`enclosed_by.title ==
 'Cook County'`) the link. Only after `in` must the parentheses be there,
 since `handle in enclosed_by` on its own is almost certainly a mistake.
 
+### Goal: Show each person's full name, sorted by first name, then surname
+
+In the Person view, with `select`:
+
+```
+primary_name.first_name + ' ' + primary_name.surname_list[0].surname as full_name
+```
+
+and `order_by`:
+
+```
+primary_name.first_name + ' ' + primary_name.surname_list[0].surname
+```
+
+`+` joins text as well as adding numbers: here a given name, a space and
+the first surname. Text joins only with text, so `primary_name.first_name +
+1` is an error. If any part has no value, the whole thing has none. See
+[Joining text with `+`](docs/where_expr.md#joining-text-with-).
+
 ## Things GOQL can't do (yet)
 
 - Anything beyond the patterns shown above -- this is a small, fixed set of

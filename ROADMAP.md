@@ -58,8 +58,13 @@ does today.
 **Values and functions**
 - Three whitelisted function-call forms exist: `like(field, 'pattern')`,
   `regex(field, 'pattern')` (see Done below), and `Date('...')`. No
-  arithmetic, string functions (`upper()`, `lower()`, concatenation), or
-  general function calls.
+  string functions (`upper()`, `lower()`, `split()`), coalescing, or
+  general function calls. Asked for in issue #56 (a first-name column
+  from `first_name`, and the call name when there is one).
+- `+` joins text (`first_name + ' ' + call`), in where, select and
+  order_by, on the record, after a link and inside a loop (`Concat`). Not
+  yet accepted by `like(...)`/`regex(...)`, whose first argument must be a
+  plain field -- the same limit as a picked entry (`[...][0]`) there.
 - `ClassName.CONST` constants: **this bullet was stale** -- found and
   corrected while adding `is`/`is not`/`not in` below. `_CONSTANT_CLASSES`
   (query_lang.py) already covers the full `GrampsType` constant space

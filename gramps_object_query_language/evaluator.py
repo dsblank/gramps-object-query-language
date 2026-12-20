@@ -74,6 +74,7 @@ from .query import (
     Backlinks,
     Collection,
     Arithmetic,
+    Concat,
     CollectionCount,
     CollectionPick,
     ColumnIndex,
@@ -415,6 +416,8 @@ def _resolve(
         return _link_pick(reader, data, ref)
     if isinstance(ref, Arithmetic):
         return _arithmetic(reader, data, ref, spec)
+    if isinstance(ref, Concat):
+        return _concat(reader, data, ref, spec)
     if isinstance(ref, FlatColumnRef):
         return get_flat_column(data, ref.name, spec)
     return get_flat_column(data, ref, spec)
@@ -725,6 +728,19 @@ def _arithmetic(reader: RecordReader, data: Any, arithmetic: Arithmetic, spec: O
         return left / right
     # `//`: the floor of the true quotient, as the SQL computes it.
     return math.floor(left / right)
+
+
+def _concat(reader: RecordReader, data: Any, concat: Concat, spec: ObjectTypeSpec) -> Optional[str]:
+    """`Concat`, evaluated -- the counterpart to `query.py`'s
+    `_render_concat`: no value when any part has none (SQL's `||` with a
+    NULL), or holds something other than text."""
+    pieces = []
+    for part in concat.parts:
+        value = part if isinstance(part, str) else _resolve(reader, data, part, spec)
+        if not isinstance(value, str):
+            return None
+        pieces.append(value)
+    return "".join(pieces)
 
 
 def _collection_pick(reader: RecordReader, data: Any, pick: CollectionPick) -> Any:

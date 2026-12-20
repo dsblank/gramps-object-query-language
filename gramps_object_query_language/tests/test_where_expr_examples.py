@@ -832,6 +832,42 @@ def test_count_through_a_hop_takes_arithmetic():
     assert run(conn, "Person", "len(parent_families[0].child_ref_list) - 1 >= 2") == [("three",)]
 
 
+def test_joined_text_doc_examples():
+    # README-query-language.md's "full name" cookbook example, and
+    # docs/where_expr.md's "Joining text with +".
+    from gramps_object_query_language.query_lang import parse_order_by
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE person (handle TEXT, json_data TEXT)")
+    conn.execute("CREATE TABLE event (handle TEXT, gramps_id TEXT, description TEXT, json_data TEXT)")
+    for handle, first, surname, events in (
+        ("js", "John", "Smith", [{"ref": "e1"}]),
+        ("aj", "Ann", "Jones", []),
+        ("jb", "John", "Baker", []),
+    ):
+        name = {"first_name": first, "call": "", "surname_list": [{"surname": surname}]}
+        conn.execute(
+            "INSERT INTO person VALUES (?, ?)",
+            (handle, json.dumps({"primary_name": name, "event_ref_list": events})),
+        )
+    conn.execute("INSERT INTO event VALUES ('e1', 'E0001', 'at home', '{}')")
+
+    full_name = "primary_name.first_name + ' ' + primary_name.surname_list[0].surname"
+    assert run(conn, "Person", full_name + " == 'John Smith'") == [("js",)]
+    assert run(
+        conn, "Person", "any(e.gramps_id + ':' + e.description == 'E0001:at home' for e in events)"
+    ) == [("js",)]
+    spec = resolve_namespace("Person")
+    select = [ref for ref, _ in parse_select(spec, ["handle", full_name + " as full_name"])]
+    query = Query(select=select, order_by=parse_order_by(spec, [full_name]))
+    sql, params = compile_query(spec, query, dialect=Dialect.SQLITE)
+    assert conn.execute(sql, params).fetchall() == [
+        ("aj", "Ann Jones"), ("jb", "John Baker"), ("js", "John Smith"),
+    ]
+    with pytest.raises(QueryLangError, match="can't join text and a number"):
+        parse_select(spec, ["primary_name.first_name + 1"])
+
+
 # --- Collections registered on other types, and self-reference ---------------
 
 
