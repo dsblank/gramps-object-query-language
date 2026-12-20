@@ -74,6 +74,7 @@ from .query import (
     Backlinks,
     Collection,
     Arithmetic,
+    Coalesce,
     Concat,
     CollectionCount,
     CollectionPick,
@@ -418,6 +419,8 @@ def _resolve(
         return _arithmetic(reader, data, ref, spec)
     if isinstance(ref, Concat):
         return _concat(reader, data, ref, spec)
+    if isinstance(ref, Coalesce):
+        return _coalesce(reader, data, ref, spec)
     if isinstance(ref, FlatColumnRef):
         return get_flat_column(data, ref.name, spec)
     return get_flat_column(data, ref, spec)
@@ -741,6 +744,22 @@ def _concat(reader: RecordReader, data: Any, concat: Concat, spec: ObjectTypeSpe
             return None
         pieces.append(value)
     return "".join(pieces)
+
+
+def _coalesce(reader: RecordReader, data: Any, coalesce: Coalesce, spec: ObjectTypeSpec) -> Any:
+    """`Coalesce`, evaluated -- the counterpart to `query.py`'s
+    `_render_coalesce`: the first part that holds a non-empty value of its
+    kind, else the last part's value (no value when it has none)."""
+    kinds = (str,) if coalesce.kind == "text" else (int, float)
+    value = None
+    for part in coalesce.parts:
+        is_literal = isinstance(part, (str, int, float)) and not isinstance(part, bool)
+        value = part if is_literal else _resolve(reader, data, part, spec)
+        if isinstance(value, bool) or not isinstance(value, kinds):
+            value = None
+        elif value:
+            return value
+    return value
 
 
 def _collection_pick(reader: RecordReader, data: Any, pick: CollectionPick) -> Any:

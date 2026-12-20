@@ -542,6 +542,10 @@ def ref_value_type(spec: ObjectTypeSpec, ref: "ColumnRef") -> Any:
         return "integer" if ref.integral else "number"
     if isinstance(ref, Concat):
         return "string"
+    if isinstance(ref, Coalesce):
+        if ref.kind == "text":
+            return "string"
+        return "integer" if ref.integral else "number"
     return None
 
 
@@ -1118,6 +1122,42 @@ class Concat:
 
     def __repr__(self) -> str:
         return "Concat(" + " + ".join(repr(part) for part in self.parts) + ")"
+
+
+#: What a `Coalesce` part counts as empty, by kind: Python's falsy text and
+#: number.
+COALESCE_EMPTY = {"text": "", "number": 0}
+
+
+@dataclass(frozen=True)
+class Coalesce:
+    """`a or b or c` as a value: `primary_name.call or
+    primary_name.first_name`. Means what Python's `or` means -- the first
+    part that isn't empty, else the last part as it is -- with a missing
+    value counting as empty. Empty is `''` for text and `0` for a number,
+    so `birth.date.sortval or death.date.sortval` skips an undated birth.
+
+    Each part is a literal (`str` for text, `int`/`float` for a number) or
+    a `ColumnRef` of the same `kind` (`"text"` or `"number"`); a flat
+    column is always a `FlatColumnRef`, as in `Concat`. `integral`: for
+    numbers, whether every part is a whole number (see `Arithmetic`).
+    """
+
+    parts: Tuple[Any, ...]
+    kind: str
+    integral: bool = False
+
+    def __post_init__(self) -> None:
+        if self.kind not in COALESCE_EMPTY:
+            raise QueryError(f"unsupported kind for 'or': {self.kind!r}")
+        if len(self.parts) < 2:
+            raise QueryError("'or' needs at least two parts")
+        for part in self.parts:
+            if isinstance(part, bool):
+                raise QueryError("'or' picks between text or numbers, not True/False")
+
+    def __repr__(self) -> str:
+        return "Coalesce(" + " or ".join(repr(part) for part in self.parts) + ")"
 
 
 @dataclass(frozen=True)
@@ -1926,7 +1966,7 @@ class FlatColumnRef:
 # like `birth.place.title` is itself a valid `ColumnRef`.
 ColumnRef = Union[
     str, JsonPath, RelatedObject, CollectionCount, FlatColumnRef, Length, JsonArrayCount, JsonArrayPick,
-    Arithmetic, Concat, Referrer, LinkPick,
+    Arithmetic, Concat, Coalesce, Referrer, LinkPick,
 ]
 SelectRef = ColumnRef
 
@@ -2366,6 +2406,8 @@ def _render_column(
         sql, params = _render_arithmetic(column, spec, dialect, treeid)
     elif isinstance(column, Concat):
         sql, params = _render_concat(column, spec, dialect, treeid)
+    elif isinstance(column, Coalesce):
+        sql, params = _render_coalesce(column, spec, dialect, treeid)
     else:
         if isinstance(column, FlatColumnRef):
             column = column.name
@@ -2481,13 +2523,19 @@ def _coerce_bool_literal(column: ColumnRef, value: Any, spec: ObjectTypeSpec) ->
 #: What a comparison's right-hand `value` can be besides a literal: another
 #: field, or a computed value -- compared field-vs-field.
 _FIELD_VALUE_TYPES = (
-    JsonPath, RelatedObject, FlatColumnRef, Arithmetic, Concat, CollectionCount, JsonArrayCount, Length,
-    JsonArrayPick, Referrer, LinkPick,
+    JsonPath, RelatedObject, FlatColumnRef, Arithmetic, Concat, Coalesce, CollectionCount, JsonArrayCount,
+    Length, JsonArrayPick, Referrer, LinkPick,
 )
 
 #: Computed values that are always numbers, so the other side of a
 #: comparison is read as a number too (PostgreSQL's cast).
 _NUMBER_TYPES = (Arithmetic, CollectionCount, JsonArrayCount, Length)
+
+
+def is_computed_number(value: Any) -> bool:
+    """A computed value that is always a number: a count, arithmetic, or
+    an `or` between numbers."""
+    return isinstance(value, _NUMBER_TYPES) or (isinstance(value, Coalesce) and value.kind == "number")
 
 
 class Comparison:
@@ -2546,8 +2594,8 @@ class Comparison:
         )
         numeric = (
             (self.op in _ORDERING_OPS and not pg_text_pair)
-            or isinstance(self.value, _NUMBER_TYPES)
-            or isinstance(self.column, _NUMBER_TYPES)
+            or is_computed_number(self.value)
+            or is_computed_number(self.column)
         )
         cast_hint = 0 if is_field_comparison and numeric else self.value
         sql_op = self._sql_op(dialect)
@@ -3807,6 +3855,41 @@ def _render_concat(
             pieces.append(sql)
             params.extend(part_params)
     return "(" + " || ".join(pieces) + ")", params
+
+
+def _render_coalesce(
+    coalesce: Coalesce,
+    spec: ObjectTypeSpec,
+    dialect: Optional[Dialect],
+    treeid: Optional[int],
+) -> Tuple[str, list]:
+    """`Coalesce` as SQL: `COALESCE(NULLIF(a, ''), NULLIF(b, ''), c)` --
+    every part but the last becomes NULL when empty, so the first non-empty
+    one wins and the last is taken as it is, as Python's `or` does. Text
+    renders as text (a literal cast to TEXT on PostgreSQL, as in
+    `_render_concat`); numbers as numbers, cast back on PostgreSQL to a
+    whole or a floating-point number as `_render_arithmetic` does."""
+    if dialect is None:
+        raise QueryError("a dialect is required to compile 'or', but none was given")
+    text = coalesce.kind == "text"
+    empty = COALESCE_EMPTY[coalesce.kind]
+    pieces: List[str] = []
+    params: list = []
+    for position, part in enumerate(coalesce.parts):
+        if isinstance(part, (str, int, float)) and not isinstance(part, bool):
+            sql = "CAST(? AS TEXT)" if text and dialect == Dialect.POSTGRESQL else "?"
+            part_params = [part]
+        else:
+            sql, part_params = _render_column(part, spec, dialect, value="" if text else 0, treeid=treeid)
+        params.extend(part_params)
+        if position < len(coalesce.parts) - 1:
+            sql = f"NULLIF({sql}, ?)"
+            params.append(empty)
+        pieces.append(sql)
+    sql = "COALESCE(" + ", ".join(pieces) + ")"
+    if dialect == Dialect.POSTGRESQL and not text:
+        sql = f"CAST({sql} AS {'BIGINT' if coalesce.integral else 'DOUBLE PRECISION'})"
+    return sql, params
 
 
 def _entry_order(alias: str, dialect: Dialect) -> str:

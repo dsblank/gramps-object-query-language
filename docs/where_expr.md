@@ -1394,6 +1394,43 @@ primary_name.first_name + ' ' + primary_name.surname_list[0].surname as full_nam
   It compares only with text.
 - `like(...)` and `regex(...)` take a field, not joined text.
 
+## Picking a value with `or`
+
+Between values, `or` picks the first one that isn't empty, as in Python:
+
+```
+primary_name.call or primary_name.first_name as known_as
+```
+
+is the call name for someone who has one, and the first name for everyone
+else. It works anywhere a value is used -- `select`, `order_by`, either
+side of a comparison, inside `+` -- on the record, after a link and inside
+a loop:
+
+```python
+Person "(primary_name.call or primary_name.first_name) == 'Will'"
+Person "(birth.date.dateval[2] or death.date.dateval[2]) < 1800"
+```
+
+```
+(primary_name.call or primary_name.first_name) + ' ' + primary_name.surname_list[0].surname
+```
+
+- **Empty** is `''` for text (how Gramps stores a name it doesn't have) and
+  `0` for a number (so an undated birth, `dateval[2]` 0, is skipped), and
+  a missing value (no birth event) is empty too. If every part is empty,
+  the result is the last part as it is: `call or first_name` is `''` for
+  someone with neither, and `call or '?'` is `'?'`.
+- **One kind.** The parts are all text or all numbers; `call or 1` is
+  refused. A date isn't a number: use its `.sortval` or `.dateval[2]`.
+  At least one part has to be a field.
+- **Parentheses in a filter.** As in Python, `or` binds more loosely than
+  `==`, so `primary_name.call or primary_name.first_name == 'Will'` means
+  `call or (first_name == 'Will')`, which mixes a value with a condition
+  and is refused with a suggestion. Write
+  `(primary_name.call or primary_name.first_name) == 'Will'`. Between
+  conditions, `or` is unchanged.
+
 ## Selecting values: the same paths in `select`
 
 Everything above describes *which rows* come back. The same path grammar
