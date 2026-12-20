@@ -1363,6 +1363,37 @@ ten years younger than the father.
   births.
 - `%` and `**` aren't supported.
 
+## Joining text with `+`
+
+`+` also joins text, as in Python: fields that hold text and text in
+quotes, anywhere a value is used -- `select`, `order_by` and either side of
+a comparison, on the record, after a link and inside a loop:
+
+```python
+Person "primary_name.first_name + ' ' + primary_name.surname_list[0].surname == 'John Smith'"
+Person "any(e.gramps_id + ':' + e.description == 'E0001:at home' for e in events)"
+```
+
+and as a column, or a sort:
+
+```
+primary_name.first_name + ' ' + primary_name.surname_list[0].surname as full_name
+```
+
+- **Text with text.** Both sides of each `+` are text: `first_name + 1`
+  and `first_name + len(events)` are refused, as Python refuses them.
+  `-`, `*`, `/` and `//` don't work on text. At least one part has to be a
+  field; `'a' + 'b'` is rejected.
+- **Missing values.** A part with no value (no birth event, in
+  `'Born ' + birth.place.title`) gives no value, as in arithmetic. An empty
+  field is a value: Gramps stores a name it doesn't have as `''`, so
+  `primary_name.call + primary_name.first_name` is just the first name for
+  someone with no call name.
+- **Comparing and sorting.** Joined text compares and sorts as any text
+  field does: `==` exactly, `<`/`>` and `order_by` ignoring case (ASCII).
+  It compares only with text.
+- `like(...)` and `regex(...)` take a field, not joined text.
+
 ## Selecting values: the same paths in `select`
 
 Everything above describes *which rows* come back. The same path grammar

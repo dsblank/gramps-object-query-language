@@ -122,8 +122,10 @@ _TOKEN_RE = re.compile(
 # What the grammar expects at the cursor, from the tokens before the word
 # being typed (see `_expected`):
 # - "operand": the start of a condition -- a name, a function, `not`.
-# - "number": after an arithmetic operator (`+ - * / //`) -- a name or
+# - "number": after an arithmetic operator (`- * / //`) -- a name or
 #   `len(`, something with a numeric value.
+# - "sum": after `+`, which also joins text -- what "number" offers, and
+#   a quoted string.
 # - "operator": what follows a complete operand -- a comparison, `in`/
 #   `is`/`not in`, `and`/`or`, and `for`/`if` inside `any(...)`/`[...]`.
 # - "value": the right-hand side of a comparison -- a name, a literal,
@@ -280,7 +282,9 @@ def _expected(text: str) -> Tuple[str, bool]:
         return "in_list", comprehension
     if last[1] in _OPERAND_AFTER and last[0] == "name":
         return "operand", comprehension
-    if last[0] == "other" and last[1] in "+-*/":
+    if last[0] == "other" and last[1] == "+":
+        return "sum", comprehension
+    if last[0] == "other" and last[1] in "-*/":
         return "number", comprehension
     if last[0] == "operator":
         return "value", comprehension
@@ -1112,8 +1116,10 @@ def complete_from_vocabularies(
             ]
         elif expected == "path":
             candidates = paths
-        elif expected == "number":
+        elif expected in ("number", "sum"):
             candidates = paths + [("len", "function", None)] + env_names
+            if expected == "sum":
+                candidates.append(('"', "punctuation", "text"))
         elif expected == "string":
             candidates = [('"', "punctuation", "text")]
         elif expected == "collection":
@@ -1199,12 +1205,12 @@ def complete_from_vocabularies(
             if not typed:
                 context = _walk(vocabs, namespace, segments, bindings)
             candidates = [] if context is None else _names_at(vocabs, context)
-            if context is not None and role in ("operand", "value", "is_value", "number"):
+            if context is not None and role in ("operand", "value", "is_value", "number", "sum"):
                 # `father.families[0]...`: one entry of a collection, across a hop.
                 candidates += _indexed_steps(vocabs, context)
             if role == "iterable":
                 candidates = _list_steps(vocabs, context, candidates, segments, bindings, later_loop)
-            elif role not in ("operand", "value", "is_value", "path", "number"):
+            elif role not in ("operand", "value", "is_value", "path", "number", "sum"):
                 candidates = []
 
     return _results(candidates, prefix, start, bindings, env)

@@ -162,6 +162,7 @@ from .query import (
     Backlinks,
     Arithmetic,
     Collection,
+    Concat,
     CollectionCount,
     CollectionPick,
     ColumnRef,
@@ -826,6 +827,16 @@ def _translate_arithmetic(node: ast.AST, spec: ObjectTypeSpec) -> dict:
         if isinstance(side, ast.BinOp):
             return _translate_arithmetic(side, spec)
         if isinstance(side, ast.Constant):
+            # `+` also joins text: `first_name + ' ' + call`. Whether the
+            # other side is text is known only once paths resolve
+            # (`_arithmetic_from_json`).
+            if isinstance(side.value, str) and isinstance(node.op, ast.Add):
+                return {"string": side.value}
+            if isinstance(side.value, str):
+                raise QueryLangError(
+                    f"{_ARITHMETIC_AST_OPS.get(type(node.op), 'this operator')} doesn't work on "
+                    f"text ({side.value!r}) -- only + joins text"
+                )
             raise QueryLangError(f"arithmetic needs numbers, not {side.value!r}")
         return {"column": _translate_column_or_computed(side, spec)}
 
@@ -841,10 +852,20 @@ def _translate_arithmetic(node: ast.AST, spec: ObjectTypeSpec) -> dict:
         }
     }
     if not _reads_a_column(result):
+        written = "text" if _joins_text(result) else "numbers"
         raise QueryLangError(
-            f"arithmetic needs at least one field, not only numbers: {_show(node)}"
+            f"arithmetic needs at least one field, not only {written}: {_show(node)}"
         )
     return result
+
+
+def _joins_text(operand: dict) -> bool:
+    if "string" in operand:
+        return True
+    if "arithmetic" in operand:
+        payload = operand["arithmetic"]
+        return _joins_text(payload["left"]) or _joins_text(payload["right"])
+    return False
 
 
 def _reads_a_column(operand: dict) -> bool:
@@ -2882,29 +2903,57 @@ _OP_CLASSES: dict[str, type] = {
 VALID_LEAF_OPS = frozenset(_OP_CLASSES) | {"in", "like", "regex", "contains"}
 
 
-def _arithmetic_side(operand: dict, spec: ObjectTypeSpec) -> Tuple[Any, bool]:
-    """One side of `{"arithmetic": ...}`: `(value, whole)` -- a literal, a
-    numeric column, or a nested `Arithmetic`, and whether it's a whole
-    number. A column that isn't a number is refused, a date with a hint."""
+def _arithmetic_side(operand: dict, spec: ObjectTypeSpec) -> Tuple[Any, str, bool]:
+    """One side of `{"arithmetic": ...}`: `(value, kind, whole)` -- a
+    literal, a column, or a nested `Arithmetic`/`Concat`; `kind` is
+    `"number"` or `"text"`; `whole` whether it's a whole number. A column
+    that is neither is refused, a date with a hint."""
     if "number" in operand:
         number = operand["number"]
         if isinstance(number, bool) or not isinstance(number, (int, float)):
             raise QueryError(f"arithmetic needs numbers, not {number!r}")
-        return number, isinstance(number, int)
+        return number, "number", isinstance(number, int)
+    if "string" in operand:
+        text = operand["string"]
+        if not isinstance(text, str):
+            raise QueryError(f"joined text needs text, not {text!r}")
+        return text, "text", False
     if "arithmetic" in operand:
         arithmetic = _arithmetic_from_json(operand["arithmetic"], spec)
-        return arithmetic, arithmetic.integral
+        if isinstance(arithmetic, Concat):
+            return arithmetic, "text", False
+        return arithmetic, "number", arithmetic.integral
     ref = json_column_to_ref(operand["column"], spec)
-    if _value_kind(ref, spec) != "number" and not _holds_numbers(ref, spec):
-        try:
-            name = default_ref_key(ref)
-        except QueryError:
-            name = "this value"
-        hint = ""
-        if name.endswith("date"):
-            hint = f" -- for a date, use {name}.sortval (a day count) or {name}.dateval[2] (its year)"
-        raise QueryError(f"{name} isn't a number, so it can't be used in arithmetic{hint}")
-    return ref, _whole_number(ref, spec)
+    kind = _value_kind(ref, spec)
+    if kind == "number" or (kind is None and _holds_numbers(ref, spec)):
+        return ref, "number", _whole_number(ref, spec)
+    if kind == "string":
+        # A flat column is a bare name, which `Concat` would read as text.
+        return (FlatColumnRef(ref) if isinstance(ref, str) else ref), "text", False
+    name = _operand_name(ref)
+    hint = ""
+    if name.endswith("date"):
+        hint = f" -- for a date, use {name}.sortval (a day count) or {name}.dateval[2] (its year)"
+    raise QueryError(f"{name} isn't a number, so it can't be used in arithmetic{hint}")
+
+
+def _operand_name(value: Any) -> str:
+    """How an error names one side of `+`/`-`/...: its path, or the
+    literal as written."""
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, FlatColumnRef):
+        return value.name
+    if isinstance(value, (CollectionCount, JsonArrayCount, Length)):
+        return "this count"
+    if isinstance(value, Arithmetic):
+        return "this calculation"
+    if isinstance(value, Concat):
+        return "this joined text"
+    try:
+        return default_ref_key(value)
+    except QueryError:
+        return "this value"
 
 
 def _schema_types(ref: ColumnRef, spec: ObjectTypeSpec) -> set:
@@ -2944,10 +2993,29 @@ def _whole_number(ref: ColumnRef, spec: ObjectTypeSpec) -> bool:
     return _schema_types(ref, spec) - {"boolean"} == {"integer"}
 
 
-def _arithmetic_from_json(payload: dict, spec: ObjectTypeSpec) -> Arithmetic:
+def _arithmetic_from_json(payload: dict, spec: ObjectTypeSpec) -> Union[Arithmetic, Concat]:
+    """`Arithmetic` for numbers, or `Concat` for `+` between text, as in
+    Python: text and a number don't mix, and only `+` works on text."""
     op = payload["op"]
-    left, left_whole = _arithmetic_side(payload["left"], spec)
-    right, right_whole = _arithmetic_side(payload["right"], spec)
+    left, left_kind, left_whole = _arithmetic_side(payload["left"], spec)
+    right, right_kind, right_whole = _arithmetic_side(payload["right"], spec)
+    if "text" in (left_kind, right_kind):
+        if op != "+":
+            text_side = left if left_kind == "text" else right
+            raise QueryError(
+                f"{_operand_name(text_side)} isn't a number, so it can't be used in "
+                f"arithmetic -- only + works on text, to join it"
+            )
+        if left_kind != right_kind:
+            text_side, number_side = (left, right) if left_kind == "text" else (right, left)
+            raise QueryError(
+                f"+ can't join text and a number: {_operand_name(text_side)} is text "
+                f"but {_operand_name(number_side)} is a number"
+            )
+        parts: List[Any] = []
+        for side in (left, right):
+            parts.extend(side.parts if isinstance(side, Concat) else (side,))
+        return Concat(tuple(parts))
     if op == "/":
         integral = False
     elif op == "//":
@@ -3142,6 +3210,8 @@ def _value_kind(column: ColumnRef, spec: ObjectTypeSpec) -> Optional[str]:
     """
     if isinstance(column, (CollectionCount, JsonArrayCount, Length, Arithmetic)):
         return "number"
+    if isinstance(column, Concat):
+        return "string"
     if isinstance(column, JsonArrayPick):
         if column.field is None:
             return None
@@ -3234,6 +3304,12 @@ def _check_number_vs_field(column: ColumnRef, value: ColumnRef, spec: ObjectType
             if kind in ("string", "boolean"):
                 raise QueryLangError(
                     f"can't compare a number with a {'text' if kind == 'string' else 'True/False'} field"
+                )
+        if isinstance(number, Concat):
+            kind = _value_kind(other, spec)
+            if kind in ("number", "boolean"):
+                raise QueryLangError(
+                    f"can't compare joined text with a {'number' if kind == 'number' else 'True/False'} field"
                 )
 
 

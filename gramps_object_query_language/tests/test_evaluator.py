@@ -3252,6 +3252,140 @@ def test_computed_value_on_the_right(indexed_hop_db, pg_conn, spec_name, keys, w
     _assert_sql_and_evaluator_agree(db, handles, spec, keys, where_expr, expected, pg_conn)
 
 
+# --- joining text: first_name + ' ' + call ------------------------------------
+
+
+@pytest.fixture(scope="module")
+def joined_text_db():
+    """People for joining text with `+`: given names of one and two words,
+    with and without a call name, one with no given name, and birth events
+    with known ids (one person has no birth at all). Not an event's
+    `description`: on SharedPostgreSQL that column is `desc_ription`, which
+    `_rows_on_postgresql`'s copied tables don't have."""
+    dbman = CLIDbManager(DbState())
+    dirpath, db_name = dbman.create_new_db_cli("_test_evaluator_joined_text", dbid="sqlite")
+    db = make_database("sqlite")
+    db.load(dirpath)
+    handles = {}
+    with DbTxn("setup", db) as trans:
+        for key, given, call, surname, birth in (
+            ("john_w", "John William", "Will", "Smith", "E-home"),
+            ("john_a", "John Adam", "", "Smith", "E-2"),
+            ("ann", "Ann", "", "Jones", None),
+            ("nameless", "", "", "Smith", "E-field"),
+        ):
+            person = Person()
+            name = _name(given, surname)
+            name.set_call_name(call)
+            person.set_primary_name(name)
+            if birth is not None:
+                ev = Event()
+                ev.set_type(EventType.BIRTH)
+                ev.set_gramps_id(birth)
+                ref = _event_ref(db.add_event(ev, trans))
+                person.add_event_ref(ref)
+                person.set_birth_ref(ref)
+            handles[key] = db.add_person(person, trans)
+    yield db, handles
+    db.close()
+    dbman.remove_database(db_name)
+
+
+_JOINED = ("john_w", "john_a", "ann", "nameless")
+
+
+@pytest.mark.parametrize(
+    "entry, expected",
+    [
+        (
+            "primary_name.first_name + ' ' + primary_name.surname_list[0].surname",
+            {"john_w": "John William Smith", "john_a": "John Adam Smith", "ann": "Ann Jones", "nameless": " Smith"},
+        ),
+        (
+            "primary_name.call + primary_name.first_name",
+            {"john_w": "WillJohn William", "john_a": "John Adam", "ann": "Ann", "nameless": ""},
+        ),
+        ("gramps_id + ':' + gramps_id", None),  # a flat column, checked below
+        # After a link: no birth gives no value, as SQL's || does.
+        (
+            "'Born ' + birth.gramps_id",
+            {"john_w": "Born E-home", "john_a": "Born E-2", "ann": None, "nameless": "Born E-field"},
+        ),
+    ],
+)
+def test_joined_text_select(joined_text_db, pg_conn, entry, expected):
+    """`+` joins text the same on SQLite, PostgreSQL and the evaluator."""
+    from gramps_object_query_language.query import Dialect, Query, compile_query
+    from gramps_object_query_language.query_lang import parse_select
+
+    db, handles = joined_text_db
+    [(ref, _)] = parse_select(PERSON, [entry + " as v"])
+    if expected is None:
+        want = {
+            handles[key]: f"{gid}:{gid}"
+            for key in _JOINED
+            for gid in [db.get_person_from_handle(handles[key]).gramps_id]
+        }
+    else:
+        want = {handles[key]: value for key, value in expected.items()}
+    query = Query(select=["handle", ref])
+    sql, params = compile_query(PERSON, query, dialect=Dialect.SQLITE)
+    db.dbapi.execute(sql, params)
+    assert {h: v for h, v in db.dbapi.fetchall() if h in want} == want, "SQLite"
+    if pg_conn is not None:
+        sql, params = compile_query(PERSON, query, dialect=Dialect.POSTGRESQL)
+        got = {h: v for h, v in _rows_on_postgresql(pg_conn, db, sql, params) if h in want}
+        assert got == want, "PostgreSQL"
+    for handle, value in want.items():
+        assert resolve_column_ref(db, db.get_person_from_handle(handle), ref, PERSON) == value, "evaluator"
+
+
+@pytest.mark.parametrize(
+    "where_expr, expected",
+    [
+        ("primary_name.first_name + ' ' + primary_name.surname_list[0].surname == 'John Adam Smith'", {"john_a"}),
+        ("'Ann Jones' == primary_name.first_name + ' ' + primary_name.surname_list[0].surname", {"ann"}),
+        ("primary_name.call + primary_name.first_name != 'Ann'", {"john_w", "john_a", "nameless"}),
+        # Ordering ignores case, as for any text (SQLite's NOCASE).
+        ("primary_name.first_name + primary_name.call < 'JOHN B'", {"john_a", "ann", "nameless"}),
+        ("'born e-f' <= 'Born ' + birth.gramps_id", {"john_w", "nameless"}),
+        # Inside a loop.
+        ("any(e.gramps_id + '!' == 'E-field!' for e in events)", {"nameless"}),
+    ],
+)
+def test_joined_text_where(joined_text_db, pg_conn, where_expr, expected):
+    db, handles = joined_text_db
+    _assert_sql_and_evaluator_agree(db, handles, PERSON, _JOINED, where_expr, expected, pg_conn)
+
+
+def test_joined_text_order_by(joined_text_db, pg_conn):
+    """Sorting by joined text puts rows in the same order on SQLite,
+    PostgreSQL (paged too) and the evaluator's `run_query`: first name,
+    then surname, then call name."""
+    from gramps_object_query_language.proxied_query import run_query
+    from gramps_object_query_language.query import Dialect, Query, compile_query
+    from gramps_object_query_language.query_lang import parse_order_by, parse_select
+
+    db, handles = joined_text_db
+    entry = "primary_name.first_name + ' ' + primary_name.surname_list[0].surname + ' ' + primary_name.call"
+    [(ref, _)] = parse_select(PERSON, [entry + " as v"])
+    order_by = parse_order_by(PERSON, [entry])
+    want = [handles[key] for key in ("nameless", "ann", "john_a", "john_w")]
+    query = Query(select=["handle", ref], order_by=order_by)
+    sql, params = compile_query(PERSON, query, dialect=Dialect.SQLITE)
+    db.dbapi.execute(sql, params)
+    assert [row[0] for row in db.dbapi.fetchall()] == want, "SQLite"
+    assert [row[0] for row in run_query(db, PERSON, None, order_by=order_by, select=["handle"])] == want
+    if pg_conn is not None:
+        def run(sql, params):
+            return _rows_on_postgresql(pg_conn, db, sql, params)
+
+        select = ["handle", ref]
+        expected = _one_query(run, PERSON, select, order_by)
+        assert [row[0] for row in expected] == want, "PostgreSQL"
+        assert _page_through(run, PERSON, select, order_by) == expected
+
+
 # --- counting a field: len([f.father for f in ...]), len(distinct([...])) ---
 
 

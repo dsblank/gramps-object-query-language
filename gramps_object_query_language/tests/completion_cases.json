@@ -1470,6 +1470,51 @@
     },
     {
       "namespace": "Person",
+      "source": "primary_name.first_name + ",
+      "contains": [
+        "\"",
+        "primary_name",
+        "birth",
+        "len"
+      ],
+      "kind": {
+        "\"": "punctuation"
+      },
+      "excludes": [
+        "not",
+        "any",
+        "None"
+      ]
+    },
+    {
+      "namespace": "Person",
+      "source": "birth.date.sortval - ",
+      "contains": [
+        "birth",
+        "len"
+      ],
+      "excludes": [
+        "\""
+      ]
+    },
+    {
+      "namespace": "Person",
+      "source": "primary_name.first_name + \" \" + primary_name.ca",
+      "expect": [
+        "call"
+      ]
+    },
+    {
+      "namespace": "Person",
+      "source": "primary_name.first_name + \" \" + primary_name.call ",
+      "contains": [
+        "==",
+        "<",
+        "and"
+      ]
+    },
+    {
+      "namespace": "Person",
       "source": "attribute_list['Age'].",
       "expect": [
         "citation_list",

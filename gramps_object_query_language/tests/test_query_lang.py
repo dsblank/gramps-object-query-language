@@ -39,6 +39,7 @@ from gramps_object_query_language.query_lang import (
 from gramps_object_query_language.query import (
     PERSON,
     FAMILY,
+    FlatColumnRef,
     And,
     CollectionCount,
     Eq,
@@ -2862,16 +2863,93 @@ def test_arithmetic_parses_in_select_where_and_order_by():
     "entry, message",
     [
         ("birth.date - death.date", "for a date, use birth.date.sortval"),
-        ("gramps_id + 1", "gramps_id isn't a number"),
+        ("gramps_id + 1", "+ can't join text and a number: gramps_id is text but 1 is a number"),
         ("1 + 2", "at least one field"),
         ("birth.date.sortval % 7", "supported: + - * / //"),
-        ("birth.date.sortval + 'x'", "needs numbers, not 'x'"),
+        ("birth.date.sortval + 'x'", "+ can't join text and a number: 'x' is text but birth.date.sortval is a number"),
+        ("birth.date.sortval - 'x'", "- doesn't work on text ('x') -- only + joins text"),
         ("birth.date.sortval + True", "needs numbers, not True"),
     ],
 )
 def test_arithmetic_rejects(entry, message):
     with pytest.raises(QueryLangError, match=re.escape(message)):
         parse_select(PERSON, [entry + " as v"])
+
+
+# --- joining text with + -------------------------------------------------------
+
+
+_FIRST = JsonPath(("primary_name", "first_name"))
+_CALL = JsonPath(("primary_name", "call"))
+
+
+@pytest.mark.parametrize(
+    "entry, parts",
+    [
+        ("primary_name.first_name + ' ' + primary_name.call", (_FIRST, " ", _CALL)),
+        ("primary_name.first_name + primary_name.call", (_FIRST, _CALL)),
+        ("'Mr. ' + primary_name.first_name", ("Mr. ", _FIRST)),
+        ("primary_name.first_name + '!'", (_FIRST, "!")),
+        # Grouped either way, it's one flat join.
+        ("primary_name.first_name + (' ' + primary_name.call)", (_FIRST, " ", _CALL)),
+        ("(primary_name.first_name + ' ') + primary_name.call", (_FIRST, " ", _CALL)),
+        # A flat column is marked as a field, never read as text.
+        ("gramps_id + ': ' + primary_name.first_name", (FlatColumnRef("gramps_id"), ": ", _FIRST)),
+    ],
+)
+def test_joined_text_parses_in_select_where_and_order_by(entry, parts):
+    from gramps_object_query_language.query import Concat
+
+    [(ref, key)] = parse_select(PERSON, [entry])
+    assert ref == Concat(parts)
+    assert key == entry
+    assert parse_order_by(PERSON, ["-" + entry])[0].column == ref
+    assert compile_expr_for_spec(PERSON, entry + " == 'x'").column == ref
+    # Written on the right of a comparison too.
+    assert compile_expr_for_spec(PERSON, "'x' < " + entry).column == ref
+
+
+def test_joined_text_reads_through_a_link_and_a_picked_entry():
+    from gramps_object_query_language.query import Concat
+
+    [(ref, _)] = parse_select(PERSON, ["birth.gramps_id + ' ' + primary_name.surname_list[0].surname"])
+    assert isinstance(ref, Concat) and isinstance(ref.parts[0], RelatedObject)
+    [(ref, _)] = parse_select(
+        PERSON, ["[a.value for a in attribute_list if a.type.value == AttributeType.OCCUPATION][0] + '!'"]
+    )
+    assert isinstance(ref, Concat) and ref.parts[1] == "!"
+
+
+@pytest.mark.parametrize(
+    "entry, message",
+    [
+        ("primary_name.first_name + 1", "+ can't join text and a number: primary_name.first_name is text but 1 is a number"),
+        ("1 + primary_name.first_name", "+ can't join text and a number: primary_name.first_name is text but 1 is a number"),
+        ("primary_name.first_name + len(event_ref_list)", "primary_name.first_name is text but this count is a number"),
+        ("'x' + birth.date.sortval - 1", "'x' is text but birth.date.sortval is a number"),
+        ("primary_name.first_name - primary_name.call", "primary_name.first_name isn't a number, so it can't be used in arithmetic -- only + works on text"),
+        ("primary_name.first_name * 2", "primary_name.first_name isn't a number"),
+        ("'a' + 'b'", "arithmetic needs at least one field, not only text"),
+        ("primary_name.first_name + birth.date", "birth.date isn't a number"),
+    ],
+)
+def test_joined_text_rejects(entry, message):
+    with pytest.raises(QueryLangError, match=re.escape(message)):
+        parse_select(PERSON, [entry + " as v"])
+
+
+@pytest.mark.parametrize(
+    "expr, message",
+    [
+        ("primary_name.first_name + primary_name.call == 3", "it holds text, so compare it with text in quotes"),
+        ("primary_name.first_name + primary_name.call == birth_ref_index", "can't compare joined text with a number field"),
+        ("primary_name.first_name + primary_name.call == len(event_ref_list)", "can't compare joined text with a number field"),
+        ("len(event_ref_list) == primary_name.first_name + primary_name.call", "can't compare a number with a text field"),
+    ],
+)
+def test_joined_text_compares_only_with_text(expr, message):
+    with pytest.raises((QueryLangError, QueryError), match=re.escape(message)):
+        compile_expr_for_spec(PERSON, expr)
 
 
 # --- counts, list entries and calculations on either side of a comparison -------

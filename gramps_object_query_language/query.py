@@ -540,6 +540,8 @@ def ref_value_type(spec: ObjectTypeSpec, ref: "ColumnRef") -> Any:
         return path_value_type(ref.element_spec, ref.field.segments)
     if isinstance(ref, Arithmetic):
         return "integer" if ref.integral else "number"
+    if isinstance(ref, Concat):
+        return "string"
     return None
 
 
@@ -1091,6 +1093,31 @@ class Arithmetic:
 
     def __repr__(self) -> str:
         return f"Arithmetic({self.left!r} {self.op} {self.right!r})"
+
+
+@dataclass(frozen=True)
+class Concat:
+    """Text joined with `+`: `primary_name.first_name + ' ' +
+    primary_name.call`. Each part is a literal `str` or a text `ColumnRef`
+    (a path, a link's field, a picked entry); a flat column is always a
+    `FlatColumnRef` here, so a bare `str` is never a column name.
+
+    Means what Python means, with SQL's missing values: a part with no
+    value gives no value, as `Arithmetic` does. An empty string is a value
+    (Gramps stores an unset name as `''`), so it joins as nothing.
+    """
+
+    parts: Tuple[Any, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.parts) < 2:
+            raise QueryError("joining text needs at least two parts")
+        for part in self.parts:
+            if isinstance(part, (bool, int, float)) or isinstance(part, Concat):
+                raise QueryError(f"text can only be joined with text, not {part!r}")
+
+    def __repr__(self) -> str:
+        return "Concat(" + " + ".join(repr(part) for part in self.parts) + ")"
 
 
 @dataclass(frozen=True)
@@ -1899,7 +1926,7 @@ class FlatColumnRef:
 # like `birth.place.title` is itself a valid `ColumnRef`.
 ColumnRef = Union[
     str, JsonPath, RelatedObject, CollectionCount, FlatColumnRef, Length, JsonArrayCount, JsonArrayPick,
-    Arithmetic, Referrer, LinkPick,
+    Arithmetic, Concat, Referrer, LinkPick,
 ]
 SelectRef = ColumnRef
 
@@ -2337,6 +2364,8 @@ def _render_column(
         sql, params = _render_link_pick(column, spec, dialect, treeid, value)
     elif isinstance(column, Arithmetic):
         sql, params = _render_arithmetic(column, spec, dialect, treeid)
+    elif isinstance(column, Concat):
+        sql, params = _render_concat(column, spec, dialect, treeid)
     else:
         if isinstance(column, FlatColumnRef):
             column = column.name
@@ -2452,7 +2481,7 @@ def _coerce_bool_literal(column: ColumnRef, value: Any, spec: ObjectTypeSpec) ->
 #: What a comparison's right-hand `value` can be besides a literal: another
 #: field, or a computed value -- compared field-vs-field.
 _FIELD_VALUE_TYPES = (
-    JsonPath, RelatedObject, FlatColumnRef, Arithmetic, CollectionCount, JsonArrayCount, Length,
+    JsonPath, RelatedObject, FlatColumnRef, Arithmetic, Concat, CollectionCount, JsonArrayCount, Length,
     JsonArrayPick, Referrer, LinkPick,
 )
 
@@ -3753,6 +3782,31 @@ def _render_arithmetic(
         cast = "BIGINT" if arithmetic.integral else "DOUBLE PRECISION"
         return f"CAST(({sql}) AS {cast})", params
     raise QueryError(f"unsupported dialect: {dialect!r}")
+
+
+def _render_concat(
+    concat: Concat,
+    spec: ObjectTypeSpec,
+    dialect: Optional[Dialect],
+    treeid: Optional[int],
+) -> Tuple[str, list]:
+    """`Concat` as SQL: the parts joined with `||`, which gives NULL when
+    any part is NULL, as the evaluator does. A field renders as text (the
+    `''` hint); a literal is bound, cast to TEXT on PostgreSQL, which can't
+    infer a type for a bare parameter on either side of `||`."""
+    if dialect is None:
+        raise QueryError("a dialect is required to compile joined text, but none was given")
+    pieces: List[str] = []
+    params: list = []
+    for part in concat.parts:
+        if isinstance(part, str):
+            pieces.append("CAST(? AS TEXT)" if dialect == Dialect.POSTGRESQL else "?")
+            params.append(part)
+        else:
+            sql, part_params = _render_column(part, spec, dialect, value="", treeid=treeid)
+            pieces.append(sql)
+            params.extend(part_params)
+    return "(" + " || ".join(pieces) + ")", params
 
 
 def _entry_order(alias: str, dialect: Dialect) -> str:
