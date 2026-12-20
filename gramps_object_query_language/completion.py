@@ -126,6 +126,8 @@ _TOKEN_RE = re.compile(
 #   `len(`, something with a numeric value.
 # - "sum": after `+`, which also joins text -- what "number" offers, and
 #   a quoted string.
+# - "value_or": after `or` between values (`call or `), at the start of
+#   the text or of a `(` group -- a value only, as "sum" offers.
 # - "operator": what follows a complete operand -- a comparison, `in`/
 #   `is`/`not in`, `and`/`or`, and `for`/`if` inside `any(...)`/`[...]`.
 # - "value": the right-hand side of a comparison -- a name, a literal,
@@ -280,6 +282,8 @@ def _expected(text: str) -> Tuple[str, bool]:
         if previous is not None and previous[0] == "string":
             return "path", comprehension
         return "in_list", comprehension
+    if _is_word(last, "or") and _or_between_values(tokens[:-1]):
+        return "value_or", comprehension
     if last[1] in _OPERAND_AFTER and last[0] == "name":
         return "operand", comprehension
     if last[0] == "other" and last[1] == "+":
@@ -295,6 +299,77 @@ def _expected(text: str) -> Tuple[str, bool]:
             return "nothing", comprehension
         return "operator", comprehension
     return "nothing", comprehension
+
+
+#: Calls that are conditions, not values.
+_CONDITION_CALLS = {"any", "exists", "like", "regex"}
+
+
+def _is_value_span(tokens: List[Tuple[str, str]]) -> bool:
+    """Are `tokens` one value -- a path, a literal, a computed value, or a
+    `(...)` group holding one -- rather than a condition?"""
+    if not tokens:
+        return False
+    if tokens[0][0] == "name" and tokens[0][1] in _CONDITION_CALLS | _NON_OPERAND_WORDS:
+        return False
+    if tokens[0] == ("other", "(") and tokens[-1] == ("other", ")"):
+        depth = 0
+        for index, (_kind, text) in enumerate(tokens):
+            depth += text in "([" and _kind == "other"
+            depth -= text in ")]" and _kind == "other"
+            if depth == 0 and index < len(tokens) - 1:
+                break  # `(a) + (b)`: not one group
+        else:
+            return _parts_are_values(tokens[1:-1])
+    depth = 0
+    for kind, text in tokens:
+        if kind == "other" and text in "([":
+            depth += 1
+        elif kind == "other" and text in ")]":
+            depth -= 1
+        elif depth == 0 and (kind == "operator" or (kind == "name" and text in _NON_OPERAND_WORDS)):
+            return False
+    return True
+
+
+def _parts_are_values(tokens: List[Tuple[str, str]]) -> bool:
+    """`a or b or ...` with every part a value (`_is_value_span`)."""
+    parts: List[List[Tuple[str, str]]] = [[]]
+    depth = 0
+    for token in tokens:
+        kind, text = token
+        if kind == "other" and text in "([":
+            depth += 1
+        elif kind == "other" and text in ")]":
+            depth -= 1
+        if depth == 0 and token == ("name", "or"):
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return all(_is_value_span(part) for part in parts)
+
+
+def _or_between_values(tokens: List[Tuple[str, str]]) -> bool:
+    """Is the `or` after `tokens` one between values (`call or `)? Only
+    where a value can stand on its own: at the start of the text (a
+    `select` or `order_by` entry) or of a plain `(` group, the `or`-chain
+    so far all values. Anywhere else `or` joins conditions."""
+    depth = 0
+    for index in range(len(tokens) - 1, -1, -1):
+        kind, text = tokens[index]
+        if kind == "other" and text in ")]":
+            depth += 1
+        elif kind == "other" and text in "([,":
+            if depth == 0:
+                previous = tokens[index - 1] if index else None
+                opens_group = text == "(" and not (
+                    previous is not None and previous[0] == "name" and previous[1] not in _NON_OPERAND_WORDS
+                )
+                return opens_group and _parts_are_values(tokens[index + 1:])
+            depth -= 1
+        elif depth == 0 and kind == "name" and text in ("and", "not", "if", "for", "in", "is"):
+            return False
+    return _parts_are_values(tokens)
 
 
 def _string_start(text: str) -> Optional[int]:
@@ -1116,9 +1191,9 @@ def complete_from_vocabularies(
             ]
         elif expected == "path":
             candidates = paths
-        elif expected in ("number", "sum"):
+        elif expected in ("number", "sum", "value_or"):
             candidates = paths + [("len", "function", None)] + env_names
-            if expected == "sum":
+            if expected in ("sum", "value_or"):
                 candidates.append(('"', "punctuation", "text"))
         elif expected == "string":
             candidates = [('"', "punctuation", "text")]
@@ -1205,12 +1280,12 @@ def complete_from_vocabularies(
             if not typed:
                 context = _walk(vocabs, namespace, segments, bindings)
             candidates = [] if context is None else _names_at(vocabs, context)
-            if context is not None and role in ("operand", "value", "is_value", "number", "sum"):
+            if context is not None and role in ("operand", "value", "is_value", "number", "sum", "value_or"):
                 # `father.families[0]...`: one entry of a collection, across a hop.
                 candidates += _indexed_steps(vocabs, context)
             if role == "iterable":
                 candidates = _list_steps(vocabs, context, candidates, segments, bindings, later_loop)
-            elif role not in ("operand", "value", "is_value", "path", "number", "sum"):
+            elif role not in ("operand", "value", "is_value", "path", "number", "sum", "value_or"):
                 candidates = []
 
     return _results(candidates, prefix, start, bindings, env)

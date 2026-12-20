@@ -162,6 +162,7 @@ from .query import (
     Backlinks,
     Arithmetic,
     Collection,
+    Coalesce,
     Concat,
     CollectionCount,
     CollectionPick,
@@ -890,7 +891,49 @@ def _is_computed(node: ast.AST) -> bool:
         or _is_internal_call(node, _DISTINCT_CHAIN)
         or _pick_root(node) is not None
         or _is_arithmetic(node)
+        or _is_value_or(node)
     )
+
+
+def _is_written_value(node: ast.AST) -> bool:
+    """Text or a number written in the query (`'?'`, `0`, `-1`)."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str) or _is_number_literal(node)
+    return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and _is_number_literal(node.operand)
+
+
+def _is_value_node(node: ast.AST) -> bool:
+    """A value rather than a condition: a path, a computed value, or text
+    or a number written in the query."""
+    return _is_path_node(node) or _is_computed(node) or _is_written_value(node)
+
+
+def _is_value_or(node: ast.AST) -> bool:
+    """`a or b` between values (`primary_name.call or
+    primary_name.first_name`): Python's `or` picking the first non-empty
+    one, rather than `or` between conditions."""
+    return (
+        isinstance(node, ast.BoolOp)
+        and isinstance(node.op, ast.Or)
+        and all(_is_value_node(value) for value in node.values)
+    )
+
+
+def _translate_value_or(node: ast.BoolOp, spec: ObjectTypeSpec) -> dict:
+    """`{"coalesce": [...]}` for `a or b or ...` between values: each part
+    `{"string": ...}`/`{"number": ...}` for one written in the query, else
+    `{"column": ...}`. Whether they're all text or all numbers is checked
+    once paths resolve (`_coalesce_from_json`)."""
+    parts = []
+    for value in node.values:
+        if _is_written_value(value):
+            literal = _translate_value(value)
+            parts.append({"string": literal} if isinstance(literal, str) else {"number": literal})
+        else:
+            parts.append({"column": _translate_column_or_computed(value, spec)})
+    if not any("column" in part for part in parts):
+        raise QueryLangError(f"'or' needs at least one field, not only values written out: {_show(node)}")
+    return {"coalesce": parts}
 
 
 def _is_arithmetic(node: ast.AST) -> bool:
@@ -912,6 +955,8 @@ def _translate_column_or_computed(node: ast.AST, spec: ObjectTypeSpec) -> Union[
     """
     if isinstance(node, ast.BinOp):
         return _translate_arithmetic(node, spec)
+    if _is_value_or(node):
+        return _translate_value_or(node, spec)  # type: ignore[arg-type]
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and not _is_number_literal(node.operand):
         return _translate_arithmetic(
             ast.BinOp(left=ast.Constant(value=0), op=ast.Sub(), right=node.operand), spec
@@ -1451,11 +1496,44 @@ def _translate_bool_or_leaf(node: ast.AST, spec: ObjectTypeSpec) -> dict:
     node shape.
     """
     if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.Or):
+            _check_condition_or(node)
         key = "and" if isinstance(node.op, ast.And) else "or"
         return {key: [_translate_bool_or_leaf(value, spec) for value in node.values]}
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return {"not": _translate_bool_or_leaf(node.operand, spec)}
     return _translate_comparison_like_node(node, spec)
+
+
+def _check_condition_or(node: ast.BoolOp) -> None:
+    """`or` where a condition is expected joins conditions. Between values
+    (`call or first_name`) it picks one, which is a value, not a condition;
+    and `call or first_name == 'John'` reads, as in Python, as `call or
+    (first_name == 'John')` -- almost certainly meant as `(call or
+    first_name) == 'John'`, so say so rather than fail on `call` alone."""
+    values = node.values
+    if _is_value_or(node):
+        text = _show(node)
+        raise QueryLangError(
+            f"{text!r} is a value (the first of them that isn't empty), not a condition "
+            f"-- compare it to something, e.g. ({text}) == ..."
+        )
+    last = values[-1]
+    if not (
+        all(_is_value_node(value) for value in values[:-1])
+        and isinstance(last, ast.Compare)
+        and len(last.ops) == 1
+        and _is_value_node(last.left)
+    ):
+        return  # each part gets its own message
+    picked = " or ".join(_show(value) for value in [*values[:-1], last.left])
+    suggestion = f"({picked}){_show(last)[len(_show(last.left)):]}"
+    first = _show(values[0])
+    raise QueryLangError(
+        f"{first!r} is a value, not a condition -- compare it to something, e.g. {first} == ... "
+        f"or {first} != None; or, to compare the first of them that isn't empty, put them "
+        f"in parentheses: {suggestion}"
+    )
 
 
 def _translate_top_level(node: ast.AST, spec: ObjectTypeSpec) -> List[dict]:
@@ -2950,6 +3028,8 @@ def _operand_name(value: Any) -> str:
         return "this calculation"
     if isinstance(value, Concat):
         return "this joined text"
+    if isinstance(value, Coalesce):
+        return "this 'or'"
     try:
         return default_ref_key(value)
     except QueryError:
@@ -3023,6 +3103,58 @@ def _arithmetic_from_json(payload: dict, spec: ObjectTypeSpec) -> Union[Arithmet
     else:
         integral = left_whole and right_whole
     return Arithmetic(op, left, right, integral)
+
+
+def _coalesce_from_json(payload: list, spec: ObjectTypeSpec) -> Coalesce:
+    """`Coalesce` for `a or b or ...` between values: all text or all
+    numbers, as one column holds -- PostgreSQL can't mix them, and a
+    choice between a name and a count means nothing."""
+    parts: List[Any] = []
+    kinds: List[str] = []
+    whole = True
+    for operand in payload:
+        if "string" in operand:
+            value, kind = operand["string"], "text"
+            if not isinstance(value, str):
+                raise QueryError(f"'or' needs text or a number, not {value!r}")
+        elif "number" in operand:
+            value, kind = operand["number"], "number"
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise QueryError(f"'or' needs text or a number, not {value!r}")
+            whole = whole and isinstance(value, int)
+        else:
+            value = json_column_to_ref(operand["column"], spec)
+            found = _value_kind(value, spec)
+            if isinstance(value, str):
+                value = FlatColumnRef(value)  # a bare name would read as text
+            if found == "number" or (found is None and _holds_numbers(value, spec)):
+                kind = "number"
+                whole = whole and _whole_number(value, spec)
+            elif found == "string":
+                kind = "text"
+            else:
+                name = _operand_name(value)
+                what = "True or False" if found == "boolean" else "neither text nor a number"
+                hint = ""
+                if name.endswith("date"):
+                    hint = f" -- for a date, use {name}.sortval (a day count) or {name}.dateval[2] (its year)"
+                raise QueryError(f"{name} is {what}, so 'or' can't pick it{hint}")
+        if isinstance(value, Coalesce):
+            # `a or (b or c)` is `a or b or c`.
+            parts.extend(value.parts)
+            kinds.extend([kind] * len(value.parts))
+        else:
+            parts.append(value)
+            kinds.append(kind)
+    if len(set(kinds)) > 1:
+        text_side = parts[kinds.index("text")]
+        number_side = parts[kinds.index("number")]
+        raise QueryError(
+            f"'or' picks between text or between numbers, not both: {_operand_name(text_side)} "
+            f"is text but {_operand_name(number_side)} is a number"
+        )
+    kind = kinds[0]
+    return Coalesce(tuple(parts), kind, integral=kind == "number" and whole)
 
 
 def _resolve_projection(spec: ObjectTypeSpec, field: Sequence[Union[str, int]]) -> ColumnRef:
@@ -3190,6 +3322,8 @@ def json_column_to_ref(column: Union[str, dict], spec: ObjectTypeSpec) -> Column
         return _pick_from_json(column["pick"], spec)
     if "arithmetic" in column:
         return _arithmetic_from_json(column["arithmetic"], spec)
+    if "coalesce" in column:
+        return _coalesce_from_json(column["coalesce"], spec)
     if "length_of_matching" in column:
         payload = column["length_of_matching"]
         array_ref, element_spec = resolve_any_path(spec, payload["path"])
@@ -3212,6 +3346,8 @@ def _value_kind(column: ColumnRef, spec: ObjectTypeSpec) -> Optional[str]:
         return "number"
     if isinstance(column, Concat):
         return "string"
+    if isinstance(column, Coalesce):
+        return "string" if column.kind == "text" else "number"
     if isinstance(column, JsonArrayPick):
         if column.field is None:
             return None
@@ -3294,24 +3430,25 @@ def _check_ordering(column: ColumnRef, op: str, spec: ObjectTypeSpec) -> None:
 
 
 def _check_number_vs_field(column: ColumnRef, value: ColumnRef, spec: ObjectTypeSpec) -> None:
-    """A count or calculation compared with a field that holds text or
-    True/False can only be a mistake, and PostgreSQL would fail on it at
-    run time; refuse it here. (Two plain fields are left as they were.)"""
-    computed = (CollectionCount, JsonArrayCount, Length, Arithmetic)
-    for number, other in ((column, value), (value, column)):
-        if isinstance(number, computed):
-            kind = _value_kind(other, spec)
-            if kind in ("string", "boolean"):
-                raise QueryLangError(
-                    f"can't compare a number with a {'text' if kind == 'string' else 'True/False'} field"
-                )
-        if isinstance(number, Concat):
-            kind = _value_kind(other, spec)
-            if kind in ("number", "boolean"):
-                raise QueryLangError(
-                    f"can't compare joined text with a {'number' if kind == 'number' else 'True/False'} field"
-                )
-
+    """A computed value (a count, a calculation, joined text, an `or`)
+    compared with a field of another kind can only be a mistake, and
+    PostgreSQL would fail on it at run time; refuse it here. (Two plain
+    fields are left as they were.)"""
+    computed = (CollectionCount, JsonArrayCount, Length, Arithmetic, Concat, Coalesce)
+    words = {"string": "text", "number": "number", "boolean": "True/False"}
+    for mine, other in ((column, value), (value, column)):
+        if not isinstance(mine, computed):
+            continue
+        mine_kind, other_kind = _value_kind(mine, spec), _value_kind(other, spec)
+        if other_kind is None or other_kind == mine_kind:
+            continue
+        if mine_kind == "number":
+            subject = "a number"
+        elif isinstance(mine, Concat):
+            subject = "joined text"
+        else:
+            subject = "text"
+        raise QueryLangError(f"can't compare {subject} with a {words[other_kind]} field")
 
 def _gramps_type_at(column: ColumnRef, spec: ObjectTypeSpec) -> Optional[type]:
     """The Gramps type class (`EventType`, `FamilyRelType`, ...) whose

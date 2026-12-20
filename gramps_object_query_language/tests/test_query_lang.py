@@ -2952,6 +2952,103 @@ def test_joined_text_compares_only_with_text(expr, message):
         compile_expr_for_spec(PERSON, expr)
 
 
+# --- a value picked with or ----------------------------------------------------
+
+
+_NICK = JsonPath(("primary_name", "nick"))
+
+
+@pytest.mark.parametrize(
+    "entry, parts, kind",
+    [
+        ("primary_name.call or primary_name.first_name", (_CALL, _FIRST), "text"),
+        ("primary_name.call or primary_name.nick or primary_name.first_name", (_CALL, _NICK, _FIRST), "text"),
+        # Grouped either way, it's one choice.
+        ("primary_name.call or (primary_name.nick or primary_name.first_name)", (_CALL, _NICK, _FIRST), "text"),
+        ("(primary_name.call or primary_name.nick) or primary_name.first_name", (_CALL, _NICK, _FIRST), "text"),
+        ("primary_name.call or '?'", (_CALL, "?"), "text"),
+        ("'?' or primary_name.call", ("?", _CALL), "text"),
+        ("gramps_id or primary_name.call", (FlatColumnRef("gramps_id"), _CALL), "text"),
+        ("birth_ref_index or -1", (FlatColumnRef("birth_ref_index"), -1), "number"),
+        ("len(event_ref_list) or 1", (Length(JsonPath(("event_ref_list",))), 1), "number"),
+    ],
+)
+def test_value_or_parses_in_select_where_and_order_by(entry, parts, kind):
+    from gramps_object_query_language.query import Coalesce
+
+    [(ref, key)] = parse_select(PERSON, [entry])
+    assert isinstance(ref, Coalesce) and ref.parts == parts and ref.kind == kind
+    assert key == entry
+    assert parse_order_by(PERSON, ["-(" + entry + ")"])[0].column == ref
+    value = "'x'" if kind == "text" else "3"
+    assert compile_expr_for_spec(PERSON, f"({entry}) == {value}").column == ref
+    assert compile_expr_for_spec(PERSON, f"{value} < ({entry})").column == ref
+
+
+def test_value_or_mixes_with_arithmetic_and_joining():
+    from gramps_object_query_language.query import Arithmetic, Coalesce, Concat
+
+    [(joined, _)] = parse_select(PERSON, ["(primary_name.call or primary_name.first_name) + ' ' + primary_name.nick"])
+    assert isinstance(joined, Concat) and isinstance(joined.parts[0], Coalesce)
+    [(picked, _)] = parse_select(PERSON, ["primary_name.call or primary_name.first_name + ' ' + primary_name.nick"])
+    assert isinstance(picked, Coalesce) and isinstance(picked.parts[1], Concat)
+    [(sum_, _)] = parse_select(PERSON, ["(birth_ref_index or 0) + 1"])
+    assert isinstance(sum_, Arithmetic) and sum_.integral
+    [(choice, _)] = parse_select(PERSON, ["birth.date.dateval[2] or 0.5"])
+    assert not choice.integral
+
+
+@pytest.mark.parametrize(
+    "entry, message",
+    [
+        ("primary_name.call or 1", "'or' picks between text or between numbers, not both: primary_name.call is text but 1 is a number"),
+        ("birth.date.sortval or primary_name.call", "primary_name.call is text but birth.date.sortval is a number"),
+        ("'a' or 'b'", "'or' needs at least one field, not only values written out"),
+        ("birth.date or primary_name.call", "birth.date is neither text nor a number, so 'or' can't pick it -- for a date, use birth.date.sortval"),
+        ("private or primary_name.call", "private is True or False, so 'or' can't pick it"),
+        ("primary_name.call or True", "expected a field here"),
+    ],
+)
+def test_value_or_rejects(entry, message):
+    with pytest.raises(QueryLangError, match=re.escape(message)):
+        parse_select(PERSON, [entry + " as v"])
+
+
+@pytest.mark.parametrize(
+    "expr, message",
+    [
+        # `or` between values, where a condition belongs.
+        (
+            "primary_name.call or primary_name.first_name",
+            "'primary_name.call or primary_name.first_name' is a value (the first of them that isn't empty), "
+            "not a condition -- compare it to something, e.g. (primary_name.call or primary_name.first_name) == ...",
+        ),
+        # Python reads this as `call or (first_name == 'Will')`.
+        (
+            "primary_name.call or primary_name.first_name == 'Will'",
+            "'primary_name.call' is a value, not a condition -- compare it to something, e.g. "
+            "primary_name.call == ... or primary_name.call != None; or, to compare the first of them "
+            "that isn't empty, put them in parentheses: (primary_name.call or primary_name.first_name) == 'Will'",
+        ),
+        (
+            "gramps_id or primary_name.call or primary_name.first_name != 'Will'",
+            "(gramps_id or primary_name.call or primary_name.first_name) != 'Will'",
+        ),
+        ("(primary_name.call or primary_name.first_name) == 3", "it holds text, so compare it with text in quotes"),
+        ("(primary_name.call or primary_name.first_name) == len(event_ref_list)", "can't compare text with a number field"),
+        ("(birth_ref_index or 0) == primary_name.call", "can't compare a number with a text field"),
+    ],
+)
+def test_value_or_where_errors(expr, message):
+    with pytest.raises((QueryLangError, QueryError), match=re.escape(message)):
+        compile_expr_for_spec(PERSON, expr)
+
+
+def test_or_between_conditions_is_unchanged():
+    compiled = compile_expr_for_spec(PERSON, "gramps_id == 'I1' or primary_name.call == 'Will'")
+    assert repr(compiled) == repr(Or(Eq("gramps_id", "I1"), Eq(_CALL, "Will")))
+
+
 # --- counts, list entries and calculations on either side of a comparison -------
 
 

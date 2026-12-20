@@ -865,6 +865,24 @@ the first surname. Text joins only with text, so `primary_name.first_name +
 1` is an error. If any part has no value, the whole thing has none. See
 [Joining text with `+`](docs/where_expr.md#joining-text-with-).
 
+### Goal: Show each person's call name, or their first name if they have none
+
+In the Person view, with `select`:
+
+```
+primary_name.call or primary_name.first_name as known_as
+```
+
+Between values, `or` picks the first that isn't empty, as in Python: a
+name Gramps doesn't have is stored empty, so people without a call name
+get their first name. To filter on it, put it in parentheses:
+
+> "(primary_name.call or primary_name.first_name) == 'Will'"
+
+Without them, `or` would join `primary_name.call` and a comparison, which
+is an error that suggests the parentheses. See
+[Picking a value with `or`](docs/where_expr.md#picking-a-value-with-or).
+
 ## Things GOQL can't do (yet)
 
 - Anything beyond the patterns shown above -- this is a small, fixed set of

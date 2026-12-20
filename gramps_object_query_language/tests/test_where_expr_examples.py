@@ -868,6 +868,33 @@ def test_joined_text_doc_examples():
         parse_select(spec, ["primary_name.first_name + 1"])
 
 
+def test_value_or_doc_examples():
+    # README-query-language.md's "call name, or first name" cookbook
+    # example, and docs/where_expr.md's "Picking a value with or".
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE person (handle TEXT, json_data TEXT)")
+    for handle, first, call, surname in (
+        ("ws", "John William", "Will", "Smith"),
+        ("aj", "Ann", "", "Jones"),
+    ):
+        name = {"first_name": first, "call": call, "surname_list": [{"surname": surname}]}
+        conn.execute("INSERT INTO person VALUES (?, ?)", (handle, json.dumps({"primary_name": name})))
+
+    assert run(conn, "Person", "(primary_name.call or primary_name.first_name) == 'Will'") == [("ws",)]
+    spec = resolve_namespace("Person")
+    select = [ref for ref, _ in parse_select(spec, [
+        "handle",
+        "primary_name.call or primary_name.first_name as known_as",
+        "(primary_name.call or primary_name.first_name) + ' ' + primary_name.surname_list[0].surname",
+    ])]
+    sql, params = compile_query(spec, Query(select=select), dialect=Dialect.SQLITE)
+    assert sorted(conn.execute(sql, params).fetchall()) == [
+        ("aj", "Ann", "Ann Jones"), ("ws", "Will", "Will Smith"),
+    ]
+    with pytest.raises(QueryLangError, match="put them in parentheses"):
+        run(conn, "Person", "primary_name.call or primary_name.first_name == 'Will'")
+
+
 # --- Collections registered on other types, and self-reference ---------------
 
 

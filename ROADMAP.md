@@ -58,9 +58,13 @@ does today.
 **Values and functions**
 - Three whitelisted function-call forms exist: `like(field, 'pattern')`,
   `regex(field, 'pattern')` (see Done below), and `Date('...')`. No
-  string functions (`upper()`, `lower()`, `split()`), coalescing, or
-  general function calls. Asked for in issue #56 (a first-name column
-  from `first_name`, and the call name when there is one).
+  string functions (`upper()`, `lower()`, `split()`) or general
+  function calls. Asked for in issue #56 (a first-name column from
+  `first_name`).
+- `or` between values picks the first non-empty one
+  (`primary_name.call or primary_name.first_name`, `Coalesce`), wherever
+  a value is used. `and` between values (Python's "first empty one") is
+  not supported; nobody has asked for it.
 - `+` joins text (`first_name + ' ' + call`), in where, select and
   order_by, on the record, after a link and inside a loop (`Concat`). Not
   yet accepted by `like(...)`/`regex(...)`, whose first argument must be a

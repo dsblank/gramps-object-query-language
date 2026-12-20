@@ -3386,6 +3386,146 @@ def test_joined_text_order_by(joined_text_db, pg_conn):
         assert _page_through(run, PERSON, select, order_by) == expected
 
 
+# --- a value picked with `or`: primary_name.call or primary_name.first_name ---
+
+
+def _assert_select_agrees(db, handles, pg_conn, entry, expected, keys):
+    """`entry` selected gives `expected` (by key) on SQLite, PostgreSQL and
+    the evaluator; numbers come back from PostgreSQL as int or float."""
+    from gramps_object_query_language.query import Dialect, Query, compile_query
+    from gramps_object_query_language.query_lang import parse_select
+
+    [(ref, _)] = parse_select(PERSON, [entry + " as v"])
+    want = {handles[key]: expected.get(key) for key in keys}
+    query = Query(select=["handle", ref])
+    sql, params = compile_query(PERSON, query, dialect=Dialect.SQLITE)
+    db.dbapi.execute(sql, params)
+    assert {h: v for h, v in db.dbapi.fetchall() if h in want} == want, "SQLite"
+    if pg_conn is not None:
+        sql, params = compile_query(PERSON, query, dialect=Dialect.POSTGRESQL)
+        got = {h: v for h, v in _rows_on_postgresql(pg_conn, db, sql, params) if h in want}
+        assert got == want, "PostgreSQL"
+        assert all(type(v) in (int, float, str) for v in got.values() if v is not None)
+    for handle, value in want.items():
+        assert resolve_column_ref(db, db.get_person_from_handle(handle), ref, PERSON) == value, "evaluator"
+
+
+@pytest.mark.parametrize(
+    "entry, expected",
+    [
+        # The first that isn't empty, else the last as it is ('').
+        (
+            "primary_name.call or primary_name.first_name",
+            {"john_w": "Will", "john_a": "John Adam", "ann": "Ann", "nameless": ""},
+        ),
+        (
+            "primary_name.call or primary_name.first_name or '?'",
+            {"john_w": "Will", "john_a": "John Adam", "ann": "Ann", "nameless": "?"},
+        ),
+        # After a link: no birth counts as empty...
+        (
+            "birth.gramps_id or primary_name.first_name",
+            {"john_w": "E-home", "john_a": "E-2", "ann": "Ann", "nameless": "E-field"},
+        ),
+        # ...and as the last part, gives no value.
+        (
+            "primary_name.call or birth.gramps_id",
+            {"john_w": "Will", "john_a": "E-2", "ann": None, "nameless": "E-field"},
+        ),
+        (
+            "(primary_name.call or primary_name.first_name) + ' ' + primary_name.surname_list[0].surname",
+            {"john_w": "Will Smith", "john_a": "John Adam Smith", "ann": "Ann Jones", "nameless": " Smith"},
+        ),
+    ],
+)
+def test_value_or_text_select(joined_text_db, pg_conn, entry, expected):
+    db, handles = joined_text_db
+    _assert_select_agrees(db, handles, pg_conn, entry, expected, _JOINED)
+
+
+@pytest.mark.parametrize(
+    "entry, expected",
+    [
+        # An undated birth (dateval 0) or none at all falls back to death.
+        (
+            "birth.date.dateval[2] or death.date.dateval[2]",
+            {"long": 1850, "short": 1900, "living": 1990, "unborn": 1950, "years": 1700,
+             "undated": 1950, "textonly": 1950},
+        ),
+        (
+            "death.date.dateval[2] or 0",
+            {"long": 1930, "short": 1905, "living": 0, "unborn": 1950, "years": 1790,
+             "undated": 1950, "textonly": 1950},
+        ),
+        (
+            "(death.date.dateval[2] or 2000) - birth.date.dateval[2]",
+            {"long": 80, "short": 5, "living": 10, "years": 90},
+        ),
+        ("death.date.dateval[2] or 0.5", {"long": 1930, "short": 1905, "living": 0.5, "unborn": 1950,
+                                          "years": 1790, "undated": 1950, "textonly": 1950}),
+    ],
+)
+def test_value_or_number_select(lifespan_db, pg_conn, entry, expected):
+    db, handles = lifespan_db
+    _assert_select_agrees(db, handles, pg_conn, entry, expected, (*_LIVES, "undated", "textonly"))
+
+
+@pytest.mark.parametrize(
+    "where_expr, expected",
+    [
+        ("(primary_name.call or primary_name.first_name) == 'Will'", {"john_w"}),
+        ("'Ann' == (primary_name.call or primary_name.first_name)", {"ann"}),
+        # Ordering ignores case, as for any text.
+        ("(primary_name.call or primary_name.first_name) < 'b'", {"ann", "nameless"}),
+        # No value is "not x", as for any field (!= is null-safe)...
+        ("(primary_name.call or birth.gramps_id) != 'x'", {"john_w", "john_a", "ann", "nameless"}),
+        # ...and not equal to anything.
+        ("(primary_name.call or birth.gramps_id) == 'E-2'", {"john_a"}),
+        ("(primary_name.call or primary_name.first_name) == primary_name.first_name", {"john_a", "ann", "nameless"}),
+        # Inside a loop.
+        ("any((e.gramps_id or 'x') == 'E-2' for e in events)", {"john_a"}),
+    ],
+)
+def test_value_or_where(joined_text_db, pg_conn, where_expr, expected):
+    db, handles = joined_text_db
+    _assert_sql_and_evaluator_agree(db, handles, PERSON, _JOINED, where_expr, expected, pg_conn)
+
+
+def test_value_or_number_where(lifespan_db, pg_conn):
+    db, handles = lifespan_db
+    _assert_sql_and_evaluator_agree(
+        db, handles, PERSON, (*_LIVES, "undated", "textonly"),
+        "(birth.date.dateval[2] or death.date.dateval[2]) < 1900", {"long", "years"}, pg_conn,
+    )
+
+
+def test_value_or_order_by(joined_text_db, pg_conn):
+    """Sorting by a value picked with `or` gives one order on SQLite,
+    PostgreSQL (paged too) and the evaluator's `run_query`."""
+    from gramps_object_query_language.proxied_query import run_query
+    from gramps_object_query_language.query import Dialect, Query, compile_query
+    from gramps_object_query_language.query_lang import parse_order_by, parse_select
+
+    db, handles = joined_text_db
+    entry = "primary_name.call or primary_name.first_name"
+    [(ref, _)] = parse_select(PERSON, [entry + " as v"])
+    order_by = parse_order_by(PERSON, [entry])
+    want = [handles[key] for key in ("nameless", "ann", "john_a", "john_w")]
+    query = Query(select=["handle", ref], order_by=order_by)
+    sql, params = compile_query(PERSON, query, dialect=Dialect.SQLITE)
+    db.dbapi.execute(sql, params)
+    assert [row[0] for row in db.dbapi.fetchall()] == want, "SQLite"
+    assert [row[0] for row in run_query(db, PERSON, None, order_by=order_by, select=["handle"])] == want
+    if pg_conn is not None:
+        def run(sql, params):
+            return _rows_on_postgresql(pg_conn, db, sql, params)
+
+        select = ["handle", ref]
+        expected = _one_query(run, PERSON, select, order_by)
+        assert [row[0] for row in expected] == want, "PostgreSQL"
+        assert _page_through(run, PERSON, select, order_by) == expected
+
+
 # --- counting a field: len([f.father for f in ...]), len(distinct([...])) ---
 
 
