@@ -1558,6 +1558,16 @@ living" on the server) is in gramps-connect's `TODO.md`.
 
 ### Other gaps (not yet scoped to this level of detail)
 
+- **A custom type's name compares with exact case** (noted 2026-12-17,
+  from gramps-connect's plain search). `type == 'census'` finds the
+  built-in Census in any case, but `type == 'tax list'` misses a custom
+  "Tax list": step 3 of "Type names" in `docs/where_expr.md` compares
+  `string` exactly. Two comparisons that look alike behave differently.
+  Fix: compare a custom name without case (NOCASE / `lower()` on the SQL
+  path, `casefold()` in the evaluator), the same as built-in names, and
+  update step 3 of the docs. gramps-connect works around it with
+  `like(type.string, 'tax list')` (simpleSearch.ts, grampsTypeSearch());
+  that could become `type == '...'` again once this is fixed.
 - **`exists(...)`/`count(...)` condition referencing the *outer* row** (e.g.
   "a child with the same surname as the father") -- not supported; would
   need the condition's column resolution to see two rows (target *and*
